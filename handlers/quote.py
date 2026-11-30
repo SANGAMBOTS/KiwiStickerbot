@@ -352,9 +352,6 @@ def register(app, fsub):
 
     @app.on_message(filters.command(["q", "quote", "r"]) & (filters.private | filters.group))
     async def quote_cmd(client: Client, message: Message):
-        if not await fsub.check(client, message):
-            return
-
         r = message.reply_to_message
         parts = message.text.split(maxsplit=1)
         cmd_name = parts[0].lstrip("/").split("@")[0].lower()

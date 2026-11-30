@@ -138,9 +138,8 @@ def register(app, fsub):
     # ==============================================
     @app.on_message(filters.command("kang") & (filters.private | filters.group))
     async def kang_cmd(client: Client, message: Message):
-        if not await fsub.check(client, message):
+        if not message.from_user:
             return
-
         uid = message.from_user.id
         r = message.reply_to_message
         if not r:
