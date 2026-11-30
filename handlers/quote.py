@@ -424,14 +424,14 @@ def register(app, fsub):
         cmd_arg = parts[1].strip() if len(parts) > 1 else ""
 
         include_reply = (cmd_name == "r")
-        if cmd_arg.lower() == "r":
-            include_reply = True
-            cmd_arg = ""
-        elif cmd_arg.lower().startswith("r "):
-            include_reply = True
-            cmd_arg = cmd_arg[2:].strip()
+        if cmd_arg:
+            if cmd_arg.lower() == "r" and cmd_name in ("q", "quote"):
+                include_reply = True
+            else:
+                # Ignore any extra text after /q or /r silently
+                return
 
-        if not r and not cmd_arg:
+        if not r:
             await reply_or_dm(
                 client,
                 message,
@@ -443,12 +443,8 @@ def register(app, fsub):
             )
             return
 
-        if r:
-            name, src = _extract_sender_name(r)
-            text = cmd_arg or _extract_msg_preview(r)
-        else:
-            name, src = _extract_sender_name(message)
-            text = cmd_arg
+        name, src = _extract_sender_name(r)
+        text = _extract_msg_preview(r)
 
         if not text:
             await reply_or_dm(client, message, small_caps("❌ Only text or captioned messages can be quoted."))
