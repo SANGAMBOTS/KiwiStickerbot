@@ -5,10 +5,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Install FFmpeg (for video stickers & custom emoji) and DejaVu fonts (for /q /r quote cards)
+# Install FFmpeg (for video stickers & custom emoji) and fonts (for /q /r quote cards)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     fonts-dejavu-core \
+    fonts-freefont-ttf \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

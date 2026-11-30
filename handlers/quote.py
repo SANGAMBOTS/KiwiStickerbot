@@ -23,14 +23,36 @@ WHITE = (255, 255, 255, 255)
 AVATAR_BG = (43, 82, 120, 255)      # fallback avatar circle (#2B5278)
 REPLY_BG = (35, 56, 77, 255)        # lighter slate-blue for the quoted reply box (#23384D)
 
-# (bold, regular) pairs, first existing wins — DejaVu on VPS/Linux, Arial on Windows/macOS
+# (bold, regular) pairs, first existing wins — Linux (Docker/VPS), Windows, macOS
 _FONT_PAIRS = [
     ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    ("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+    ("/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+     "/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
+    ("C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/segoeui.ttf"),
     ("C:/Windows/Fonts/arialbd.ttf", "C:/Windows/Fonts/arial.ttf"),
     ("/System/Library/Fonts/Supplemental/Arial Bold.ttf",
      "/System/Library/Fonts/Supplemental/Arial.ttf"),
 ]
+
+# Fallback mapping for small-caps & stylized Unicode letters that NFKC does not normalize
+_FANCY_CHAR_MAP = str.maketrans({
+    "ᴀ": "A", "ʙ": "B", "ᴄ": "C", "ᴅ": "D", "ᴇ": "E", "ꜰ": "F", "ɢ": "G",
+    "ʜ": "H", "ɪ": "I", "ᴊ": "J", "ᴋ": "K", "ʟ": "L", "ᴍ": "M", "ɴ": "N",
+    "ᴏ": "O", "ᴘ": "P", "ǫ": "Q", "ʀ": "R", "ꜱ": "S", "ᴛ": "T", "ᴜ": "U",
+    "ᴠ": "V", "ᴡ": "W", "x": "x", "ʏ": "Y", "ᴢ": "Z",
+    "ғ": "F", "ᴀ": "A", "ᴁ": "AE", "ᴃ": "B", "ᴆ": "D", "ᴌ": "L", "ᴎ": "N",
+    "ᴐ": "O", "ᴑ": "O", "ᴔ": "OE", "ᴕ": "OU", "ᴙ": "R", "ᴚ": "R", "ᴦ": "G",
+    "ᴧ": "L", "ᴨ": "P", "ᴩ": "R", "ᴪ": "PS", "ᴫ": "L",
+    "α": "a", "β": "b", "ε": "e", "ι": "i", "κ": "k", "ν": "v", "ο": "o",
+    "ρ": "p", "σ": "s", "τ": "t", "υ": "u", "χ": "x",
+    "ᵃ": "a", "ᵇ": "b", "ᶜ": "c", "ᵈ": "d", "ᵉ": "e", "ᶠ": "f", "ᵍ": "g",
+    "ʰ": "h", "ⁱ": "i", "ʲ": "j", "ᵏ": "k", "ˡ": "l", "ᵐ": "m", "ⁿ": "n",
+    "ᵒ": "o", "ᵖ": "p", "ʳ": "r", "ˢ": "s", "ᵗ": "t", "ᵘ": "u", "ᵛ": "v",
+    "ʷ": "w", "ˣ": "x", "ʸ": "y", "ᶻ": "z",
+})
 
 
 def _fonts():
@@ -51,23 +73,33 @@ def _fonts():
 _NAME_F, _TEXT_F, _REPLY_NAME_F, _REPLY_TEXT_F = _fonts()
 
 
+def _is_glyph_renderable(ch, font, notdef, has_notdef):
+    if ch.isspace():
+        return True
+    m = bytes(font.getmask(ch))
+    if has_notdef and m == notdef:
+        return False
+    if not any(m) and ord(ch) > 0x2000:
+        return False
+    return True
+
+
 def _renderable(text, font):
-    """Normalize fancy Unicode math/script letters via NFKC, then drop unrenderable glyphs."""
+    """Normalize fancy Unicode math/script letters via NFKC + fallback map, then drop unrenderable glyphs."""
     try:
         text = unicodedata.normalize("NFKC", text)
         notdef = bytes(font.getmask("\ue010"))
         has_notdef = any(notdef)
         out = []
         for ch in text:
-            if ch.isspace():
+            if _is_glyph_renderable(ch, font, notdef, has_notdef):
                 out.append(ch)
                 continue
-            m = bytes(font.getmask(ch))
-            if has_notdef and m == notdef:  # font draws a box for it
-                continue
-            if not any(m) and ord(ch) > 0x2000:  # invisible: missing glyph
-                continue
-            out.append(ch)
+            mapped = ch.translate(_FANCY_CHAR_MAP)
+            if mapped != ch:
+                for mch in mapped:
+                    if _is_glyph_renderable(mch, font, notdef, has_notdef):
+                        out.append(mch)
         return "".join(out)
     except Exception:
         return text
@@ -195,7 +227,13 @@ def _quote_sticker(
     canvas.paste(av, (pad, pad), av)
 
     d = ImageDraw.Draw(canvas)
-    d.text((pad + av_size + 16, pad + 14), name, font=_NAME_F, fill=NAME_C)
+    try:
+        name_bb = d.textbbox((0, 0), name, font=_NAME_F)
+        name_h = name_bb[3] - name_bb[1]
+        name_y = pad + (av_size - name_h) // 2 - name_bb[1]
+    except Exception:
+        name_y = pad + 14
+    d.text((pad + av_size + 16, name_y), name, font=_NAME_F, fill=NAME_C)
 
     if has_reply:
         overlay = Image.new("RGBA", (W, h), (0, 0, 0, 0))
@@ -245,8 +283,13 @@ def _extract_sender_name(msg: Message):
     first = getattr(src, "first_name", "") or ""
     last = getattr(src, "last_name", "") or ""
     full_name = f"{first} {last}".strip()
-    name = full_name or getattr(src, "title", None) or getattr(src, "username", None) or "Anonymous"
-    return name, src
+    username = getattr(src, "username", None)
+    title = getattr(src, "title", None)
+    raw_name = full_name or title or (f"@{username}" if username else None) or "Anonymous"
+    # If the user's display name is purely emojis/unrenderable symbols, fall back to @username
+    if not _renderable(raw_name, _NAME_F).strip() and username:
+        raw_name = f"@{username}"
+    return raw_name, src
 
 
 def _extract_msg_preview(msg: Message):
