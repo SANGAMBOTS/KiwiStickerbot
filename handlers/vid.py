@@ -8,8 +8,8 @@ def register(app, fsub):
         normalize_sticker_png, create_sticker, increment_pack_sticker_count,
         increment_sticker_count, generate_vid_preview, upload_to_catbox,
         normalize_video_sticker, cleanup_temp_files, probe_video_duration,
-        cancel_user_session, MAX_PREVIEW_SECONDS, DURATION_TOLERANCE,
-        register_user_command, CATEGORY_STICKER, packs_collection
+        probe_video_dimensions, cancel_user_session, MAX_PREVIEW_SECONDS,
+        DURATION_TOLERANCE, register_user_command, CATEGORY_STICKER, packs_collection
     )
     import asyncio, os, uuid, time
     from io import BytesIO
@@ -48,7 +48,7 @@ def register(app, fsub):
     # ==============================================
     # HANDLE MEDIA (/vid Flow)
     # ==============================================
-    @app.on_message((filters.video | filters.document | filters.sticker | filters.photo) & (filters.private | filters.group), group=11)
+    @app.on_message((filters.video | filters.document | filters.sticker | filters.photo | filters.animation) & (filters.private | filters.group), group=11)
     async def handle_vid_media(client: Client, message: Message):
         if not message.from_user:
             return
@@ -68,6 +68,7 @@ def register(app, fsub):
 
         is_static_input = False
         is_webm_input = False
+        is_gif_input = False
         file_name = ""
         mime = ""
 
@@ -75,12 +76,17 @@ def register(app, fsub):
             is_static_input = True
         elif message.sticker:
             if message.sticker.is_animated:
-                await reply_or_dm(client, message, small_caps("❌ Animated .TGS stickers are not supported. Send an MP4, WEBM, Photo, or Static Sticker."))
+                await reply_or_dm(client, message, small_caps("❌ Animated .TGS stickers are not supported. Send an MP4, GIF, WEBM, Photo, or Static Sticker."))
                 return
             if message.sticker.is_video:
                 is_webm_input = True
             else:
                 is_static_input = True
+        elif message.animation:
+            file_name = (message.animation.file_name or "").lower()
+            mime = (message.animation.mime_type or "").lower()
+            if "gif" in mime or file_name.endswith(".gif"):
+                is_gif_input = True
         elif message.video:
             file_name = (message.video.file_name or "").lower()
             mime = (message.video.mime_type or "").lower()
@@ -89,16 +95,18 @@ def register(app, fsub):
         elif message.document:
             mime = (message.document.mime_type or "").lower()
             file_name = (message.document.file_name or "").lower()
-            if mime.startswith("image/") or file_name.endswith((".png", ".jpg", ".jpeg", ".webp")):
+            if mime == "image/gif" or file_name.endswith(".gif"):
+                is_gif_input = True
+            elif mime.startswith("image/") or file_name.endswith((".png", ".jpg", ".jpeg", ".webp")):
                 is_static_input = True
             elif mime.startswith("video/") or file_name.endswith(".mp4") or file_name.endswith(".webm"):
                 if "webm" in mime or file_name.endswith(".webm"):
                     is_webm_input = True
             else:
-                await reply_or_dm(client, message, small_caps("❌ Invalid file. Please upload a Video (MP4/WEBM), Photo, or Static Sticker."))
+                await reply_or_dm(client, message, small_caps("❌ Invalid file. Please upload a Video (MP4/GIF/WEBM), Photo, or Static Sticker."))
                 return
         else:
-            await reply_or_dm(client, message, small_caps("❌ Invalid file. Please upload a Video (MP4/WEBM), Photo, or Static Sticker."))
+            await reply_or_dm(client, message, small_caps("❌ Invalid file. Please upload a Video (MP4/GIF/WEBM), Photo, or Static Sticker."))
             return
 
         old_preview = session.pop("preview_message", None)
@@ -140,7 +148,7 @@ def register(app, fsub):
             return
 
         session["is_static"] = False
-        ext = ".webm" if is_webm_input else ".mp4"
+        ext = ".webm" if is_webm_input else (".gif" if is_gif_input else ".mp4")
         temp_raw = os.path.join(TEMP_DIR, f"vid_raw_{uid}_{uuid.uuid4().hex}{ext}")
         webm_out = os.path.join(TEMP_DIR, f"vid_norm_{uid}_{uuid.uuid4().hex}.webm")
 
@@ -154,6 +162,10 @@ def register(app, fsub):
                 return
 
             duration = await probe_video_duration(temp_raw)
+            if duration is None and is_gif_input:
+                gw, gh = await probe_video_dimensions(temp_raw)
+                if gw and gh:
+                    duration = 0.0
             if duration is None:
                 cleanup_temp_files(temp_raw)
                 await proc.edit_text(small_caps("❌ Video probe failed: Invalid codec, unsupported media format, or corrupted file."))
@@ -172,6 +184,7 @@ def register(app, fsub):
             cleanup_temp_files(session.get("video_path"), session.get("webm_path"))
             session["video_path"] = temp_raw
             session["webm_path"] = webm_out
+            session["webm_text"] = None
 
             if "text_option_done" in session:
                 session["step"] = "vid_preview"
@@ -235,8 +248,8 @@ def register(app, fsub):
             client, message,
             small_caps(
                 "✅ Pack name saved.\n\n"
-                "Now send your MP4 video or Telegram Video Sticker (WEBM).\n\n"
-                "Supported: MP4, WEBM Sticker"
+                "Now send your MP4 video, GIF, or Telegram Video Sticker (WEBM).\n\n"
+                "Supported: MP4, GIF, WEBM Sticker"
             ),
             reply_markup=kb
         )
@@ -412,6 +425,24 @@ def register(app, fsub):
 
         proc = await client.send_message(chat_id, small_caps("⚙️ Uploading..."))
 
+        is_static = bool(session.get("is_static"))
+        overlay_text = session.get("text")
+
+        if not is_static and overlay_text != session.get("webm_text"):
+            input_path = session.get("video_path")
+            if input_path and os.path.exists(input_path):
+                await proc.edit_text(small_caps("⚙️ Adding Text to Video Sticker..."))
+                new_webm = os.path.join(TEMP_DIR, f"vid_norm_{uid}_{uuid.uuid4().hex}.webm")
+                ok, err = await normalize_video_sticker(input_path, new_webm, text=overlay_text)
+                if not ok:
+                    cleanup_temp_files(new_webm)
+                    await proc.edit_text(small_caps(f"❌ Failed to add text to video sticker: {err}"))
+                    return
+                cleanup_temp_files(webm_path)
+                webm_path = new_webm
+                session["webm_path"] = new_webm
+                session["webm_text"] = overlay_text
+
         if not webm_path or not os.path.exists(webm_path):
             cleanup_temp_files(session.get("video_path"), session.get("webm_path"), session.get("preview_path"))
             vid_sessions.pop(uid, None)
@@ -420,8 +451,6 @@ def register(app, fsub):
 
         with open(webm_path, "rb") as f:
             video_bytes = f.read()
-
-        is_static = bool(session.get("is_static"))
 
         if not telegram_pack_name:
             await proc.edit_text(small_caps("⚙️ Creating Pack..."))
@@ -526,8 +555,8 @@ def register(app, fsub):
                 pass
 
             text = small_caps(
-                "Now send your MP4 video or Telegram Video Sticker (WEBM).\n\n"
-                "Supported: MP4, WEBM Sticker"
+                "Now send your MP4 video, GIF, or Telegram Video Sticker (WEBM).\n\n"
+                "Supported: MP4, GIF, WEBM Sticker"
             )
             if is_group:
                 mention = f"[{callback.from_user.first_name}](tg://user?id={callback.from_user.id})"
@@ -584,8 +613,8 @@ def register(app, fsub):
         chat_id = callback.message.chat.id
         is_group = callback.message.chat.type != "private"
         text = small_caps(
-            "Now send your MP4 video or Telegram Video Sticker (WEBM).\n\n"
-            "Supported: MP4, WEBM Sticker"
+            "Now send your MP4 video, GIF, or Telegram Video Sticker (WEBM).\n\n"
+            "Supported: MP4, GIF, WEBM Sticker"
         )
         if is_group:
             mention = f"[{callback.from_user.first_name}](tg://user?id={callback.from_user.id})"
@@ -652,7 +681,7 @@ def register(app, fsub):
         if choice == "replace":
             session["step"] = "vid_waiting_media"
             await callback.message.reply_text(
-                small_caps("Send another MP4 video or WEBM Video Sticker."),
+                small_caps("Send another MP4 video, GIF, or WEBM Video Sticker."),
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("❌ Cancel", callback_data="vidflow_cancel")]
                 ])

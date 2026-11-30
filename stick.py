@@ -854,6 +854,62 @@ async def probe_video_duration(path):
     except Exception:
         return None
 
+async def probe_video_dimensions(path):
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None, None
+    cmd = [
+        FFPROBE_PATH, "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "json", path
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, _ = await proc.communicate()
+        if proc.returncode != 0:
+            return None, None
+        data = json.loads(stdout.decode(errors="ignore"))
+        streams = data.get("streams") or []
+        if streams:
+            w = streams[0].get("width")
+            h = streams[0].get("height")
+            if w and h:
+                return int(w), int(h)
+        return None, None
+    except Exception:
+        return None, None
+
+
+def _render_video_text_overlay(text, width, height, out_path):
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    font_size = max(22, width // 11)
+    font = get_font(font_size)
+    max_w = int(width * 0.85)
+    wrapped = wrap_text(text, max_w, font, draw)
+
+    bbox = draw.multiline_textbbox((0, 0), wrapped, font=font)
+    th = bbox[3] - bbox[1]
+    pad = max(14, height // 24)
+    y = max(pad, height - th - pad)
+
+    lines = wrapped.split("\n")
+    line_height = font_size + 6
+    cy = y
+    for line in lines:
+        lb = draw.textbbox((0, 0), line, font=font)
+        lw = lb[2] - lb[0]
+        x = max(8, (width - lw) // 2)
+        draw_text_with_outline(draw, (x, cy), line, font)
+        cy += line_height
+
+    img.save(out_path, format="PNG")
+
+
 def _escape_ffmpeg_text(text):
     return (
         text.replace("\\", "\\\\")
@@ -862,25 +918,63 @@ def _escape_ffmpeg_text(text):
             .replace("%", "\\%")
     )
 
-async def normalize_video_sticker(input_path, output_path):
-    vf = "scale=512:512:force_original_aspect_ratio=decrease,fps=30"
-    cmd = [
-        FFMPEG_PATH, "-y",
-        "-i", input_path,
-        "-t", str(MAX_PREVIEW_SECONDS),
-        "-vf", vf,
-        "-c:v", "libvpx-vp9",
-        "-pix_fmt", "yuva420p",
-        "-b:v", "200k",
-        "-maxrate", "250k",
-        "-bufsize", "500k",
-        "-an",
-        "-deadline", "realtime",
-        "-cpu-used", "6",
-        "-auto-alt-ref", "0",
-        output_path
-    ]
+async def normalize_video_sticker(input_path, output_path, text=None):
+    overlay_png = None
     try:
+        if text:
+            src_w, src_h = await probe_video_dimensions(input_path)
+            if src_w and src_h:
+                scale = min(512.0 / src_w, 512.0 / src_h)
+                out_w = max(64, int(round(src_w * scale)))
+                out_h = max(64, int(round(src_h * scale)))
+            else:
+                out_w, out_h = 512, 512
+            overlay_png = os.path.join(TEMP_DIR, f"vid_ovr_{uuid.uuid4().hex}.png")
+            await asyncio.to_thread(_render_video_text_overlay, text, out_w, out_h, overlay_png)
+
+        def _build_cmd(bitrate, maxrate, bufsize):
+            if overlay_png:
+                fc = (
+                    "[0:v]scale=512:512:force_original_aspect_ratio=decrease,"
+                    "fps=30,format=yuva420p[vid];"
+                    "[vid][1:v]overlay=(W-w)/2:H-h:format=auto[out]"
+                )
+                return [
+                    FFMPEG_PATH, "-y",
+                    "-i", input_path,
+                    "-i", overlay_png,
+                    "-t", str(MAX_PREVIEW_SECONDS),
+                    "-filter_complex", fc,
+                    "-map", "[out]",
+                    "-c:v", "libvpx-vp9",
+                    "-pix_fmt", "yuva420p",
+                    "-b:v", bitrate,
+                    "-maxrate", maxrate,
+                    "-bufsize", bufsize,
+                    "-an",
+                    "-deadline", "realtime",
+                    "-cpu-used", "6",
+                    "-auto-alt-ref", "0",
+                    output_path
+                ]
+            return [
+                FFMPEG_PATH, "-y",
+                "-i", input_path,
+                "-t", str(MAX_PREVIEW_SECONDS),
+                "-vf", "scale=512:512:force_original_aspect_ratio=decrease,fps=30",
+                "-c:v", "libvpx-vp9",
+                "-pix_fmt", "yuva420p",
+                "-b:v", bitrate,
+                "-maxrate", maxrate,
+                "-bufsize", bufsize,
+                "-an",
+                "-deadline", "realtime",
+                "-cpu-used", "6",
+                "-auto-alt-ref", "0",
+                output_path
+            ]
+
+        cmd = _build_cmd("200k", "250k", "500k")
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -892,22 +986,7 @@ async def normalize_video_sticker(input_path, output_path):
             return False, err
         file_size = os.path.getsize(output_path)
         if file_size > 256 * 1024:
-            cmd_retry = [
-                FFMPEG_PATH, "-y",
-                "-i", input_path,
-                "-t", str(MAX_PREVIEW_SECONDS),
-                "-vf", vf,
-                "-c:v", "libvpx-vp9",
-                "-pix_fmt", "yuva420p",
-                "-b:v", "110k",
-                "-maxrate", "140k",
-                "-bufsize", "280k",
-                "-an",
-                "-deadline", "realtime",
-                "-cpu-used", "6",
-                "-auto-alt-ref", "0",
-                output_path
-            ]
+            cmd_retry = _build_cmd("110k", "140k", "280k")
             proc2 = await asyncio.create_subprocess_exec(
                 *cmd_retry,
                 stdout=asyncio.subprocess.PIPE,
@@ -921,35 +1000,53 @@ async def normalize_video_sticker(input_path, output_path):
         return False, "FFmpeg is not installed on the server."
     except Exception as e:
         return False, str(e)
+    finally:
+        if overlay_png:
+            cleanup_temp_files(overlay_png)
+
 
 async def generate_vid_preview(input_path, output_path, text=None):
-    vf_parts = [
-        "scale=512:512:force_original_aspect_ratio=decrease",
-        "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black"
-    ]
-    if text:
-        safe_text = _escape_ffmpeg_text(text)
-        vf_parts.append(
-            f"drawtext=text='{safe_text}':fontcolor=white:fontsize=48:"
-            f"borderw=3:bordercolor=black:x=(w-text_w)/2:y=h-th-30"
-        )
-    vf = ",".join(vf_parts)
-
-    cmd = [
-        FFMPEG_PATH, "-y",
-        "-i", input_path,
-        "-t", str(MAX_PREVIEW_SECONDS),
-        "-vf", vf,
-        "-c:v", "libx264",
-        "-preset", "veryfast",
-        "-crf", "28",
-        "-pix_fmt", "yuv420p",
-        "-an",
-        "-movflags", "+faststart",
-        output_path
-    ]
-
+    overlay_png = None
     try:
+        if text:
+            overlay_png = os.path.join(TEMP_DIR, f"vid_povr_{uuid.uuid4().hex}.png")
+            await asyncio.to_thread(_render_video_text_overlay, text, 512, 512, overlay_png)
+            fc = (
+                "[0:v]scale=512:512:force_original_aspect_ratio=decrease,"
+                "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black[vid];"
+                "[vid][1:v]overlay=0:0:format=auto[out]"
+            )
+            cmd = [
+                FFMPEG_PATH, "-y",
+                "-i", input_path,
+                "-i", overlay_png,
+                "-t", str(MAX_PREVIEW_SECONDS),
+                "-filter_complex", fc,
+                "-map", "[out]",
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "28",
+                "-pix_fmt", "yuv420p",
+                "-an",
+                "-movflags", "+faststart",
+                output_path
+            ]
+        else:
+            vf = "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black"
+            cmd = [
+                FFMPEG_PATH, "-y",
+                "-i", input_path,
+                "-t", str(MAX_PREVIEW_SECONDS),
+                "-vf", vf,
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "28",
+                "-pix_fmt", "yuv420p",
+                "-an",
+                "-movflags", "+faststart",
+                output_path
+            ]
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -964,6 +1061,9 @@ async def generate_vid_preview(input_path, output_path, text=None):
         return False, "FFmpeg is not installed on the server."
     except Exception as e:
         return False, str(e)
+    finally:
+        if overlay_png:
+            cleanup_temp_files(overlay_png)
 
 async def upload_to_yuki(file_path):
     for attempt in range(1, 4):
