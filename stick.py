@@ -1348,6 +1348,36 @@ async def group_start_gate(client: Client, message: Message):
     raise StopPropagation
 
 # ==============================================
+# GROUP SESSION BUTTON OWNER GUARD
+# ==============================================
+def _extract_msg_owner_uid(msg: Message):
+    """Return the user_id who owns a bot session message in a group, or None."""
+    if not msg:
+        return None
+    for ents in (getattr(msg, "entities", None), getattr(msg, "caption_entities", None)):
+        if ents:
+            for ent in ents:
+                u = getattr(ent, "user", None)
+                if u and not getattr(u, "is_bot", False):
+                    return u.id
+    r = getattr(msg, "reply_to_message", None)
+    if r and getattr(r, "from_user", None) and not getattr(r.from_user, "is_bot", False):
+        return r.from_user.id
+    return None
+
+@app.on_callback_query(filters.group, group=-1)
+async def group_session_owner_guard(client: Client, callback: CallbackQuery):
+    if not callback.from_user or not callback.message:
+        return
+    owner_uid = _extract_msg_owner_uid(callback.message)
+    if owner_uid is not None and callback.from_user.id != owner_uid:
+        await callback.answer(
+            "❌ Only the user who started this session can use these buttons.",
+            show_alert=True,
+        )
+        raise StopPropagation
+
+# ==============================================
 # GLOBAL 20s COMMAND RATE LIMIT (FLOOD WAIT)
 # ==============================================
 COMMAND_COOLDOWN_SECONDS = int(os.getenv("COMMAND_COOLDOWN_SECONDS", "20"))
