@@ -1,3 +1,46 @@
+import re
+
+
+def parse_starts(value, duration):
+    tokens = re.split(r"[,\s]+", value.strip())
+    if len(tokens) > 50:
+        raise ValueError("Send up to 50 timestamps at once.")
+    starts = []
+    for token in tokens:
+        if not re.fullmatch(r"(?:[0-9]{1,4}:)?[0-9]{1,6}(?:\.[0-9]{1,3})?", token):
+            raise ValueError("Send seconds or mm:ss, e.g. 0, 12.5, 1:05")
+        minutes, sep, seconds = token.rpartition(":")
+        if sep and float(seconds) >= 60:
+            raise ValueError("Seconds after ':' must be below 60.")
+        start = int(minutes or 0) * 60 + float(seconds)
+        if start + 3 > duration + 1e-6:
+            raise ValueError(f"{token} leaves less than 3 seconds. Last start: {int((duration-3)*1000)/1000}s")
+        if start not in starts:
+            starts.append(start)
+    return starts
+
+
+async def ask_timestamps(session, proc, duration):
+    from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+
+    session["step"] = "vid_timestamps"
+    await proc.edit_text(
+        f"Video: {duration:.2f}s. Where should each 3-second sticker start?\n"
+        "Send up to 50 starts in seconds or mm:ss, separated by commas, spaces or new lines.\n"
+        "Example: 0, 8.5, 00:25, 1:03",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Cancel", callback_data="vidflow_cancel")]])
+    )
+
+
+def reset_media_sessions(uid):
+    from stick import plain_sessions, vid_sessions, cleanup_temp_files
+
+    for sessions in (plain_sessions, vid_sessions):
+        old = sessions.pop(uid, None)
+        if old:
+            cleanup_temp_files(*(old.get(key) for key in ("media_path", "video_path", "webm_path", "preview_path")))
+
+
 def register(app, fsub):
     import stick as _stick_module
     from stick import (
@@ -9,7 +52,7 @@ def register(app, fsub):
         increment_sticker_count, generate_vid_preview, upload_to_catbox,
         normalize_video_sticker, cleanup_temp_files, probe_video_duration,
         probe_video_dimensions, cancel_user_session, MAX_PREVIEW_SECONDS,
-        DURATION_TOLERANCE, register_user_command, CATEGORY_STICKER, packs_collection
+        register_user_command, CATEGORY_STICKER, packs_collection
     )
     import asyncio, os, uuid, time
     from io import BytesIO
@@ -27,10 +70,7 @@ def register(app, fsub):
         if not await fsub.check(client, message):
             return
         uid = message.from_user.id
-        if uid in vid_sessions:
-            cleanup_temp_files(vid_sessions[uid].get("video_path"), vid_sessions[uid].get("webm_path"), vid_sessions[uid].get("preview_path"))
-            vid_sessions.pop(uid, None)
-
+        reset_media_sessions(uid)
         vid_sessions[uid] = {"step": "vid_waiting_destination", "started_at": time.time()}
 
         kb = InlineKeyboardMarkup([
@@ -40,7 +80,7 @@ def register(app, fsub):
         ])
         await reply_or_dm(
             client, message,
-            small_caps("🎥 **Create Video Sticker**\n\nWhere do you want to save it?"),
+            small_caps("🎥 **Create Video Sticker (Bulk Timestamps)**\n\nWhere do you want to save it?"),
             reply_markup=kb
         )
     register_user_command("vid", "Create a video sticker from an MP4 video or WEBM sticker.", category=CATEGORY_STICKER)
@@ -66,6 +106,7 @@ def register(app, fsub):
 
         pack = get_pack_by_index(uid, pack_index)
 
+        is_tgs = False
         is_static_input = False
         is_webm_input = False
         is_gif_input = False
@@ -76,9 +117,8 @@ def register(app, fsub):
             is_static_input = True
         elif message.sticker:
             if message.sticker.is_animated:
-                await reply_or_dm(client, message, small_caps("❌ Animated .TGS stickers are not supported. Send an MP4, GIF, WEBM, Photo, or Static Sticker."))
-                return
-            if message.sticker.is_video:
+                is_tgs = True
+            elif message.sticker.is_video:
                 is_webm_input = True
             else:
                 is_static_input = True
@@ -95,7 +135,9 @@ def register(app, fsub):
         elif message.document:
             mime = (message.document.mime_type or "").lower()
             file_name = (message.document.file_name or "").lower()
-            if mime == "image/gif" or file_name.endswith(".gif"):
+            if file_name.endswith(".tgs") or mime == "application/x-tgsticker":
+                is_tgs = True
+            elif mime == "image/gif" or file_name.endswith(".gif"):
                 is_gif_input = True
             elif mime.startswith("image/") or file_name.endswith((".png", ".jpg", ".jpeg", ".webp")):
                 is_static_input = True
@@ -109,6 +151,7 @@ def register(app, fsub):
             await reply_or_dm(client, message, small_caps("❌ Invalid file. Please upload a Video (MP4/GIF/WEBM), Photo, or Static Sticker."))
             return
 
+        session.pop("starts", None)
         old_preview = session.pop("preview_message", None)
         if old_preview:
             try:
@@ -148,9 +191,9 @@ def register(app, fsub):
             return
 
         session["is_static"] = False
-        ext = ".webm" if is_webm_input else (".gif" if is_gif_input else ".mp4")
+        ext = ".tgs" if is_tgs else ".webm" if is_webm_input else (".gif" if is_gif_input else ".mp4")
         temp_raw = os.path.join(TEMP_DIR, f"vid_raw_{uid}_{uuid.uuid4().hex}{ext}")
-        webm_out = os.path.join(TEMP_DIR, f"vid_norm_{uid}_{uuid.uuid4().hex}.webm")
+
 
         try:
             await client.download_media(message, file_name=temp_raw)
@@ -161,6 +204,32 @@ def register(app, fsub):
                 await proc.edit_text(small_caps("❌ Download failed or empty file received."))
                 return
 
+            if is_tgs:
+                import sys
+                rendered = temp_raw + ".mkv"
+                try:
+                    worker = await asyncio.create_subprocess_exec(
+                        sys.executable, os.path.join(os.path.dirname(__file__), "render_tgs.py"),
+                        temp_raw, rendered, _stick_module.FFMPEG_PATH
+                    )
+                    try:
+                        result = await asyncio.wait_for(worker.wait(), timeout=60)
+                    except asyncio.TimeoutError:
+                        worker.kill()
+                        await worker.wait()
+                        raise ValueError("Animated sticker rendering timed out.")
+                    if result:
+                        raise ValueError("Could not render this animated sticker.")
+                except Exception:
+                    cleanup_temp_files(rendered)
+                    raise
+                finally:
+                    cleanup_temp_files(temp_raw)
+                temp_raw = rendered
+
+            if vid_sessions.get(uid) is not session:
+                cleanup_temp_files(temp_raw)
+                return
             duration = await probe_video_duration(temp_raw)
             if duration is None and is_gif_input:
                 gw, gh = await probe_video_dimensions(temp_raw)
@@ -170,41 +239,33 @@ def register(app, fsub):
                 cleanup_temp_files(temp_raw)
                 await proc.edit_text(small_caps("❌ Video probe failed: Invalid codec, unsupported media format, or corrupted file."))
                 return
-            if duration > MAX_PREVIEW_SECONDS + DURATION_TOLERANCE:
-                cleanup_temp_files(temp_raw)
-                await proc.edit_text(small_caps(f"❌ Video is too long ({duration:.1f}s). Maximum allowed duration is 3 seconds."))
-                return
-
-            ok, err = await normalize_video_sticker(temp_raw, webm_out)
-            if not ok:
-                cleanup_temp_files(temp_raw)
-                await proc.edit_text(small_caps(f"❌ Failed to process video: {err}"))
-                return
-
             cleanup_temp_files(session.get("video_path"), session.get("webm_path"))
-            session["video_path"] = temp_raw
-            session["webm_path"] = webm_out
-            session["webm_text"] = None
-
-            if "text_option_done" in session:
-                session["step"] = "vid_preview"
-                await proc.delete()
-                await send_vid_preview(client, message.chat.id, message.from_user, uid, is_group=message.chat.type != "private")
-            else:
-                session["step"] = "vid_waiting_text_option"
-                kb = InlineKeyboardMarkup([
-                    [InlineKeyboardButton("✏ Add Text", callback_data="vidtext_add"),
-                     InlineKeyboardButton("⏭ Skip", callback_data="vidtext_skip")],
-                    [InlineKeyboardButton("❌ Cancel", callback_data="vidflow_cancel")]
-                ])
-                await proc.edit_text(small_caps("Do you want to add text?"), reply_markup=kb)
+            session.update(video_path=temp_raw, webm_path=None, duration=duration)
+            if duration > MAX_PREVIEW_SECONDS:
+                await ask_timestamps(session, proc, duration)
+                return
+            await offer_video_text(client, message, uid, session, proc)
 
         except Exception as e:
-            cleanup_temp_files(temp_raw, webm_out)
+            cleanup_temp_files(temp_raw)
             await proc.edit_text(small_caps(f"❌ Error: {str(e)}"))
             # BUG 3 FIX: Do NOT pop session on transient errors
 
     # ==============================================
+    async def offer_video_text(client, message, uid, session, proc):
+        if "text_option_done" in session:
+            session["step"] = "vid_preview"
+            await proc.delete()
+            await send_vid_preview(client, message.chat.id, message.from_user, uid, is_group=message.chat.type != "private")
+        else:
+            session["step"] = "vid_waiting_text_option"
+            kb = InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏ Add Text", callback_data="vidtext_add"),
+                 InlineKeyboardButton("⏭ Skip", callback_data="vidtext_skip")],
+                [InlineKeyboardButton("❌ Cancel", callback_data="vidflow_cancel")]
+            ])
+            await proc.edit_text(small_caps("Do you want to add text?"), reply_markup=kb)
+
     # TEXT ROUTING FOR /vid
     # ==============================================
     @app.on_message(filters.text & (filters.private | filters.group), group=5)
@@ -215,7 +276,17 @@ def register(app, fsub):
         if uid not in vid_sessions:
             return
         step = vid_sessions[uid].get("step")
-        if step == "vid_waiting_pack_name":
+        if step == "vid_timestamps" and not message.text.startswith("/"):
+            session = vid_sessions[uid]
+            try:
+                session["starts"] = parse_starts(message.text, session["duration"])
+            except ValueError as exc:
+                await reply_or_dm(client, message, str(exc))
+                return
+            session["step"] = "vid_processing"
+            proc = await reply_or_dm(client, message, "Timestamps selected.")
+            await offer_video_text(client, message, uid, session, proc)
+        elif step == "vid_waiting_pack_name":
             await handle_vid_new_pack_name(client, message, uid)
         elif step in ("vid_waiting_text_input", "vid_editing_text_input"):
             await handle_vid_text_input(client, message, uid)
@@ -248,8 +319,8 @@ def register(app, fsub):
             client, message,
             small_caps(
                 "✅ Pack name saved.\n\n"
-                "Now send your MP4 video, GIF, or Telegram Video Sticker (WEBM).\n\n"
-                "Supported: MP4, GIF, WEBM Sticker"
+                "Now send your MP4 video, GIF, or Telegram Sticker (TGS or WEBM).\n\n"
+                "Long video? Send timestamps next for 3-second clips. Photos and static stickers also supported."
             ),
             reply_markup=kb
         )
@@ -356,7 +427,7 @@ def register(app, fsub):
         cleanup_temp_files(session.get("preview_path"))
         output_preview = os.path.join(TEMP_DIR, f"vid_prev_{uid}_{uuid.uuid4().hex}.mp4")
 
-        ok, err = await generate_vid_preview(input_path, output_preview, overlay_text)
+        ok, err = await generate_vid_preview(input_path, output_preview, overlay_text, start=session.get("starts", [0])[0])
         if not ok:
             await status_msg.edit_text(small_caps(f"❌ Failed to generate video preview: {err}"))
             return
@@ -365,12 +436,9 @@ def register(app, fsub):
 
         try:
             catbox_url = await upload_to_catbox(output_preview)
-            session["catbox_url"] = catbox_url
-            session["preview_path"] = output_preview
-            session["step"] = "vid_preview"
-        except Exception as e:
-            await status_msg.edit_text(small_caps(f"❌ Catbox Upload Error: {str(e)}"))
-            return
+        except Exception:
+            catbox_url = None
+        session.update(catbox_url=catbox_url, preview_path=output_preview, step="vid_preview")
 
         try:
             await status_msg.delete()
@@ -390,6 +458,10 @@ def register(app, fsub):
             mention = f"[{from_user.first_name}](tg://user?id={from_user.id})"
             caption = f"{mention}\n\n{caption}"
 
+        starts = session.get("starts")
+        if starts:
+            caption += f"\nPreview at {starts[0]}s. Save adds {len(starts)} sticker(s) with the same text and emoji."
+
         rows = [
             [InlineKeyboardButton("✅ Save To Pack", callback_data="vidpreview_save"),
              InlineKeyboardButton("🔄 Replace Video", callback_data="vidpreview_replace")],
@@ -407,7 +479,18 @@ def register(app, fsub):
     # ==============================================
     # SAVE VIDEO STICKER
     # ==============================================
+    saving = set()
+
     async def save_vid_sticker(client, chat_id, from_user, uid):
+        if uid in saving:
+            return
+        saving.add(uid)
+        try:
+            await save_batch(client, chat_id, from_user, uid)
+        finally:
+            saving.discard(uid)
+
+    async def save_batch(client, chat_id, from_user, uid):
         session = vid_sessions.get(uid)
         if not session:
             await client.send_message(chat_id, small_caps("Session Expired\nPlease run /vid again."))
@@ -428,20 +511,18 @@ def register(app, fsub):
         is_static = bool(session.get("is_static"))
         overlay_text = session.get("text")
 
-        if not is_static and overlay_text != session.get("webm_text"):
-            input_path = session.get("video_path")
-            if input_path and os.path.exists(input_path):
-                await proc.edit_text(small_caps("⚙️ Adding Text to Video Sticker..."))
-                new_webm = os.path.join(TEMP_DIR, f"vid_norm_{uid}_{uuid.uuid4().hex}.webm")
-                ok, err = await normalize_video_sticker(input_path, new_webm, text=overlay_text)
-                if not ok:
-                    cleanup_temp_files(new_webm)
-                    await proc.edit_text(small_caps(f"❌ Failed to add text to video sticker: {err}"))
-                    return
+        starts = session.get("starts", [0])
+        if not is_static:
+            webm_path = os.path.join(TEMP_DIR, f"vid_norm_{uid}_{uuid.uuid4().hex}.webm")
+            session["webm_path"] = webm_path
+            ok, err = await normalize_video_sticker(session["video_path"], webm_path, overlay_text, start=starts[0])
+            if vid_sessions.get(uid) is not session:
                 cleanup_temp_files(webm_path)
-                webm_path = new_webm
-                session["webm_path"] = new_webm
-                session["webm_text"] = overlay_text
+                return
+            if not ok:
+                cleanup_temp_files(webm_path)
+                await proc.edit_text(f"Encoding failed: {err}")
+                return
 
         if not webm_path or not os.path.exists(webm_path):
             cleanup_temp_files(session.get("video_path"), session.get("webm_path"), session.get("preview_path"))
@@ -484,11 +565,35 @@ def register(app, fsub):
             increment_pack_sticker_count(uid, pack_index)
         increment_sticker_count(uid)
 
+        saved = 1
+        failure = ""
+        for start in starts[1:]:
+            if vid_sessions.get(uid) is not session:
+                return
+            try:
+                ok, err = await normalize_video_sticker(session["video_path"], webm_path, overlay_text, start=start)
+                if vid_sessions.get(uid) is not session:
+                    cleanup_temp_files(webm_path)
+                    return
+                if ok:
+                    with open(webm_path, "rb") as f:
+                        clip = f.read()
+                    ok, err = await add_video_sticker_to_pack(client, uid, telegram_pack_name, clip, emoji)
+                if not ok:
+                    raise RuntimeError(err)
+                saved += 1
+                increment_pack_sticker_count(uid, pack_index)
+                increment_sticker_count(uid)
+            except Exception as exc:
+                failure = f"Stopped at {start}s: {exc}"
+                break
+
         updated_pack = get_pack_by_index(uid, pack_index)
         total_count = updated_pack.get("total_stickers", 1) if updated_pack else 1
 
         cleanup_temp_files(session.get("video_path"), session.get("webm_path"), session.get("preview_path"))
-        vid_sessions.pop(uid, None)
+        if vid_sessions.get(uid) is session:
+            vid_sessions.pop(uid, None)
 
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🌟 Open Pack", url=f"https://t.me/addstickers/{telegram_pack_name}")],
@@ -497,7 +602,7 @@ def register(app, fsub):
         ])
         await proc.edit_text(
             small_caps(
-                f"✅ Video Sticker Added Successfully\n\n"
+                f"Saved {saved}/{len(starts)} sticker(s). {failure}\n\n"
                 f"📦 Pack Name: {display_title}\n"
                 f"🆔 Pack Index: {pack_index}\n"
                 f"🎭 Sticker Type: Video Sticker\n"
@@ -555,8 +660,8 @@ def register(app, fsub):
                 pass
 
             text = small_caps(
-                "Now send your MP4 video, GIF, or Telegram Video Sticker (WEBM).\n\n"
-                "Supported: MP4, GIF, WEBM Sticker"
+                "Now send your MP4 video, GIF, or Telegram Sticker (TGS or WEBM).\n\n"
+                "Long video? Send timestamps next for 3-second clips. Photos and static stickers also supported."
             )
             if is_group:
                 mention = f"[{callback.from_user.first_name}](tg://user?id={callback.from_user.id})"
@@ -613,8 +718,8 @@ def register(app, fsub):
         chat_id = callback.message.chat.id
         is_group = callback.message.chat.type != "private"
         text = small_caps(
-            "Now send your MP4 video, GIF, or Telegram Video Sticker (WEBM).\n\n"
-            "Supported: MP4, GIF, WEBM Sticker"
+            "Now send your MP4 video, GIF, or Telegram Sticker (TGS or WEBM).\n\n"
+            "Long video? Send timestamps next for 3-second clips. Photos and static stickers also supported."
         )
         if is_group:
             mention = f"[{callback.from_user.first_name}](tg://user?id={callback.from_user.id})"
@@ -745,6 +850,7 @@ def register(app, fsub):
             return
 
         await callback.answer()
+        reset_media_sessions(uid)
         vid_sessions[uid] = {
             "step": "vid_waiting_media",
             "pack_index": pack_index,

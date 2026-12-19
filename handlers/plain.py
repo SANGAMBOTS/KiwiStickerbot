@@ -1,5 +1,7 @@
 def register(app, fsub):
+    from handlers.vid import ask_timestamps, reset_media_sessions
     from stick import (
+        vid_sessions,
         small_caps, reply_or_dm, plain_sessions, TEMP_DIR, DEFAULT_EMOJI,
         get_user_packs, get_pack_by_index, get_user_pack,
         get_next_pack_index, create_pack_record, create_unique_sticker_pack,
@@ -39,9 +41,7 @@ def register(app, fsub):
         if not await fsub.check(client, message):
             return
         uid = message.from_user.id
-        if uid in plain_sessions:
-            cleanup_temp_files(plain_sessions[uid].get("media_path"))
-            plain_sessions.pop(uid, None)
+        reset_media_sessions(uid)
         plain_sessions[uid] = {"step": "plain_waiting_destination", "started_at": time.time()}
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("🆕 New Pack", callback_data="plaindest_new")],
@@ -181,9 +181,16 @@ def register(app, fsub):
                         cleanup_temp_files(temp_input)
                         await proc.edit_text(small_caps("❌ Video probe failed: Invalid codec, unsupported media format, or corrupted file."))
                         return
-                    if duration > MAX_PREVIEW_SECONDS + DURATION_TOLERANCE:
-                        cleanup_temp_files(temp_input)
-                        await proc.edit_text(small_caps(f"❌ Video is too long ({duration:.1f}s). Maximum allowed duration is 3 seconds."))
+                    if duration > MAX_PREVIEW_SECONDS:
+                        if plain_sessions.get(uid) is not session:
+                            cleanup_temp_files(temp_input)
+                            return
+                        plain_sessions.pop(uid)
+                        cleanup_temp_files(session.pop("media_path", None))
+                        session.update(video_path=temp_input, duration=duration, is_static=False,
+                                       text_option_done=True, text=None, webm_path=None)
+                        vid_sessions[uid] = session
+                        await ask_timestamps(session, proc, duration)
                         return
 
                     ok, err = await normalize_video_sticker(temp_input, media_path)
@@ -665,6 +672,7 @@ def register(app, fsub):
             return
 
         await callback.answer()
+        reset_media_sessions(uid)
         plain_sessions[uid] = {
             "step": "plain_waiting_media",
             "pack_index": pack_index,

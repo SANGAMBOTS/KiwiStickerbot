@@ -918,7 +918,7 @@ def _escape_ffmpeg_text(text):
             .replace("%", "\\%")
     )
 
-async def normalize_video_sticker(input_path, output_path, text=None):
+async def normalize_video_sticker(input_path, output_path, text=None, start=0):
     overlay_png = None
     try:
         if text:
@@ -932,70 +932,30 @@ async def normalize_video_sticker(input_path, output_path, text=None):
             overlay_png = os.path.join(TEMP_DIR, f"vid_ovr_{uuid.uuid4().hex}.png")
             await asyncio.to_thread(_render_video_text_overlay, text, out_w, out_h, overlay_png)
 
-        def _build_cmd(bitrate, maxrate, bufsize):
-            if overlay_png:
-                fc = (
-                    "[0:v]scale=512:512:force_original_aspect_ratio=decrease,"
-                    "fps=30,format=yuva420p[vid];"
-                    "[vid][1:v]overlay=(W-w)/2:H-h:format=auto[out]"
-                )
-                return [
-                    FFMPEG_PATH, "-y",
-                    "-i", input_path,
-                    "-i", overlay_png,
-                    "-t", str(MAX_PREVIEW_SECONDS),
-                    "-filter_complex", fc,
-                    "-map", "[out]",
-                    "-c:v", "libvpx-vp9",
-                    "-pix_fmt", "yuva420p",
-                    "-b:v", bitrate,
-                    "-maxrate", maxrate,
-                    "-bufsize", bufsize,
-                    "-an",
-                    "-deadline", "realtime",
-                    "-cpu-used", "6",
-                    "-auto-alt-ref", "0",
-                    output_path
-                ]
-            return [
-                FFMPEG_PATH, "-y",
-                "-i", input_path,
-                "-t", str(MAX_PREVIEW_SECONDS),
-                "-vf", "scale=512:512:force_original_aspect_ratio=decrease,fps=30",
-                "-c:v", "libvpx-vp9",
-                "-pix_fmt", "yuva420p",
-                "-b:v", bitrate,
-                "-maxrate", maxrate,
-                "-bufsize", bufsize,
-                "-an",
-                "-deadline", "realtime",
-                "-cpu-used", "6",
-                "-auto-alt-ref", "0",
-                output_path
+        source = [FFMPEG_PATH, "-y", "-ss", str(start), "-i", input_path]
+        vf = "scale=512:512:force_original_aspect_ratio=decrease:flags=lanczos,fps=30,setsar=1,format=yuva420p"
+        if overlay_png:
+            source += ["-i", overlay_png, "-filter_complex",
+                       f"[0:v]{vf}[vid];[vid][1:v]overlay=(W-w)/2:H-h:repeatlast=1:format=auto[out]",
+                       "-map", "[out]"]
+        else:
+            source += ["-vf", vf]
+        for bitrate in (630, 500, 360, 230, 120):
+            cmd = source + [
+                "-t", str(MAX_PREVIEW_SECONDS), "-an", "-c:v", "libvpx-vp9",
+                "-pix_fmt", "yuva420p", "-b:v", f"{bitrate}k", "-crf", "20",
+                "-deadline", "good", "-cpu-used", "3", "-row-mt", "1",
+                "-auto-alt-ref", "0", output_path
             ]
-
-        cmd = _build_cmd("200k", "250k", "500k")
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0 or not os.path.exists(output_path):
-            err = stderr.decode(errors="ignore")[-500:] if stderr else "Unknown FFmpeg error"
-            return False, err
-        file_size = os.path.getsize(output_path)
-        if file_size > 256 * 1024:
-            cmd_retry = _build_cmd("110k", "140k", "280k")
-            proc2 = await asyncio.create_subprocess_exec(
-                *cmd_retry,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE
-            )
-            await proc2.communicate()
-            if proc2.returncode != 0 or not os.path.exists(output_path):
-                return False, "Failed to compress video to under 256KB."
-        return True, None
+            proc = await asyncio.create_subprocess_exec(*cmd, stderr=asyncio.subprocess.PIPE)
+            _, stderr = await proc.communicate()
+            if proc.returncode or not os.path.exists(output_path):
+                return False, stderr.decode(errors="ignore")[-500:]
+            if os.path.getsize(output_path) <= 256 * 1024:
+                if not await probe_video_duration(output_path):
+                    return False, "No frames at this timestamp."
+                return True, None
+        return False, "Cannot fit this clip within 256 KB."
     except FileNotFoundError:
         return False, "FFmpeg is not installed on the server."
     except Exception as e:
@@ -1005,7 +965,7 @@ async def normalize_video_sticker(input_path, output_path, text=None):
             cleanup_temp_files(overlay_png)
 
 
-async def generate_vid_preview(input_path, output_path, text=None):
+async def generate_vid_preview(input_path, output_path, text=None, start=0):
     overlay_png = None
     try:
         if text:
@@ -1013,11 +973,11 @@ async def generate_vid_preview(input_path, output_path, text=None):
             await asyncio.to_thread(_render_video_text_overlay, text, 512, 512, overlay_png)
             fc = (
                 "[0:v]scale=512:512:force_original_aspect_ratio=decrease,"
-                "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black[vid];"
+                "fps=30,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black[vid];"
                 "[vid][1:v]overlay=0:0:format=auto[out]"
             )
             cmd = [
-                FFMPEG_PATH, "-y",
+                FFMPEG_PATH, "-y", "-ss", str(start),
                 "-i", input_path,
                 "-i", overlay_png,
                 "-t", str(MAX_PREVIEW_SECONDS),
@@ -1025,22 +985,22 @@ async def generate_vid_preview(input_path, output_path, text=None):
                 "-map", "[out]",
                 "-c:v", "libx264",
                 "-preset", "veryfast",
-                "-crf", "28",
+                "-crf", "20",
                 "-pix_fmt", "yuv420p",
                 "-an",
                 "-movflags", "+faststart",
                 output_path
             ]
         else:
-            vf = "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black"
+            vf = "scale=512:512:force_original_aspect_ratio=decrease,fps=30,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black"
             cmd = [
-                FFMPEG_PATH, "-y",
+                FFMPEG_PATH, "-y", "-ss", str(start),
                 "-i", input_path,
                 "-t", str(MAX_PREVIEW_SECONDS),
                 "-vf", vf,
                 "-c:v", "libx264",
                 "-preset", "veryfast",
-                "-crf", "28",
+                "-crf", "20",
                 "-pix_fmt", "yuv420p",
                 "-an",
                 "-movflags", "+faststart",
