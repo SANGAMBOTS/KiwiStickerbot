@@ -1,1 +1,1 @@
-worker: python stick.py
+web: python stick.py

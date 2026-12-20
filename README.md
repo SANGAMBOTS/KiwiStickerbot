@@ -200,3 +200,17 @@ https://github.com/itachiplub-cloud
 # 📜 License
 
 MIT License
+
+## Bot health and UptimeRobot
+
+Run one web service with `python stick.py`. Do not run a second worker with the same Telegram session. Set credentials in the hosting dashboard. The container excludes local environment and Telegram session files.
+
+Use the platform's `PORT` and enable a public HTTPS domain. Railway checks `/health` during deployment. For Render, set Health Check Path to `/health`. Without `PORT`, local runs listen on `http://127.0.0.1:8080/health`.
+
+In UptimeRobot add an HTTP(s) monitor for `https://YOUR-BOT-DOMAIN/health` with a five-minute interval. GET and HEAD work at both `/health` and `/`. A ready Pyrogram session returns 200. A disconnected session returns 503. The endpoint starts after bot initialization, so startup or a stalled bot loop can cause a timeout. It does not send test messages or check MongoDB. Monitoring does not guarantee that the host will stay awake.
+
+### Render Web Service
+
+For a new Blueprint, connect the bot repository and select its root `render.yaml`. Enter the five requested environment values in Render. If you create a Web Service manually, select Docker, leave Root Directory empty when the Dockerfile is at the repository root, leave Docker Command blank and set Health Check Path to `/health`. Render supplies PORT. Use your existing database and collection names if you changed the defaults. Set OWNER_ID separately if the owner differs from the first admin.
+
+For UptimeRobot, copy the public Render service URL and append `/health`. Free services can spin down. A sleeping Telegram bot cannot receive updates to wake itself. Use an always-on instance if uninterrupted operation is essential.

@@ -1,0 +1,11 @@
+.git
+.venv
+venv
+.env
+.env.*
+*.session*
+**/*.session*
+**/__pycache__
+__pycache__
+temp_stickers
+*.pyc

@@ -8,6 +8,7 @@ import json
 import uuid
 import asyncio
 import aiohttp
+from bot_health import run_with_health
 import shutil
 from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont
@@ -2871,7 +2872,7 @@ def main():
                 except Exception:
                     pass
 
-                idle()
+                app.loop.run_until_complete(run_with_health(app, idle))
             break
         except Exception as e:
             if "RPC_CALL_FAIL" in str(e) or "500" in str(e) or "InternalServerError" in type(e).__name__:
@@ -2882,4 +2883,6 @@ def main():
                 raise
 
 if __name__ == "__main__":
+    # Handler imports must reuse the running client and its event loop.
+    sys.modules["stick"] = sys.modules[__name__]
     main()
