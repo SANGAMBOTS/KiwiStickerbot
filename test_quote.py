@@ -47,9 +47,9 @@ class QuoteTests(unittest.IsolatedAsyncioTestCase):
             buf = self.source.reply_sticker.await_args.kwargs["sticker"]
             self.assertLess(len(buf.getvalue()),512*1024)
             with Image.open(buf) as card:
-                self.assertEqual(card.width,512)
+                self.assertEqual(max(card.size),512)
                 self.assertLessEqual(card.height,512)
-                self.assertGreater(card.getpixel((290,card.height//2))[0],220)
+                self.assertGreater(card.getpixel((card.width//2,card.height//2))[0],220)
 
     async def test_parent_selection(self):
         self.cmd.text="/q r"
@@ -68,7 +68,7 @@ class QuoteTests(unittest.IsolatedAsyncioTestCase):
         self.client.download_media.return_value = stream
         await self.command(self.client, self.cmd)
         with Image.open(self.source.reply_sticker.await_args.kwargs["sticker"]) as card:
-            self.assertGreater(card.getpixel((290,card.height//2))[0],220)
+            self.assertGreater(card.getpixel((card.width//2,card.height//2))[0],220)
 
     async def test_count_order(self):
         self.source.id = 10
@@ -87,7 +87,7 @@ class QuoteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([r[1] for r in rows],["hello","hi","etc"][:n])
             sent = self.source.reply_sticker.await_args.kwargs["sticker"]
             with Image.open(sent) as card:
-                self.assertEqual(card.width,512)
+                self.assertEqual(max(card.size),512)
                 self.assertLessEqual(card.height,512)
             self.client.get_messages.assert_awaited_with(-42,[11,12,13,14],replies=0)
         self.assertEqual(self.source.reply_sticker.await_count,2)
@@ -116,9 +116,9 @@ class QuoteTests(unittest.IsolatedAsyncioTestCase):
         row = ("Cherry","Photo",png("blue"),png("red"),None,None)
         with Image.open(quote._conversation([row]*3)) as card:
             self.assertEqual(max(card.size),512)
-            self.assertGreater(card.getpixel((480,132))[2],200)
-            self.assertGreater(card.getpixel((200,80))[0],200)
-            self.assertLess(card.getpixel((200,20))[0],150)
+            self.assertGreater(card.getpixel((card.width-19,140))[2],200)
+            self.assertGreater(card.getpixel((card.width//2,80))[0],200)
+            self.assertLess(card.getpixel((card.width//2,20))[0],150)
         row = (*row[:-1],("Kaizen","Hi"))
         with Image.open(quote._conversation([row]*5)) as card:
             self.assertEqual(max(card.size),512)

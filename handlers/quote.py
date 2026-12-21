@@ -11,7 +11,7 @@ import asyncio
 import io
 import unicodedata
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pyrogram import Client, filters
 from pyrogram.errors import RPCError
 from pyrogram.types import Message
@@ -245,17 +245,18 @@ def _picture(data):
         return image
 
 
-def _photo_card(name, data, avatar, caption, parent=None):
+def _media_card(name, data, avatar, caption, parent=None, multi=False):
     # Keep the whole picture visible, even on portrait screenshots.
-    left, width = 68, W - 68
-    lines = _wrap(_renderable(caption, _REPLY_TEXT_F), _REPLY_TEXT_F, width-32) if caption else []
-    if len(lines) > 3:
-        lines = lines[:3]
-        lines[-1] = _truncate_px(lines[-1] + "...", _REPLY_TEXT_F, width-32)
-    footer = 16 + 30*len(lines) if lines else 0
     top = 58 + (64 if parent else 0)
     photo = _picture(data)
-    height = min(HMAX-top-footer, max(144, round(width*photo.height/photo.width)))
+    available = (340 if multi else HMAX) - top
+    footer = 76 if caption else 0
+    thumb = ImageOps.contain(photo,(W-68,available-footer),Image.Resampling.LANCZOS)
+    width, height = thumb.size
+    lines = _lines(caption, _REPLY_TEXT_F, max(50,width-32), 2) if caption else []
+    # Narrow portraits stay narrow. Unused canvas is transparent.
+    width = max(width, 160)
+    left = 0 if multi else 68
     h = top + height + footer
     card = Image.new("RGBA", (width,h), "#332c40")
     d = ImageDraw.Draw(card)
@@ -264,19 +265,23 @@ def _photo_card(name, data, avatar, caption, parent=None):
         d.rounded_rectangle((12,54,width-12,112), radius=10, fill=REPLY_BG)
         for y, label, font, color in ((57,parent[0],_REPLY_NAME_F,NAME_C),(82,parent[1],_REPLY_TEXT_F,TEXT_C)):
             d.text((20,y), _truncate_px(" ".join(label.split()),font,width-40),font=font,fill=color)
-    frame = ImageOps.fit(photo,(width,height)).filter(ImageFilter.GaussianBlur(14))
-    thumb = ImageOps.contain(photo,(width,height),Image.Resampling.LANCZOS)
-    frame.paste(thumb, ((width-thumb.width)//2,(height-thumb.height)//2))
-    card.paste(frame,(0,top))
+    card.paste(thumb,((width-thumb.width)//2,top))
     for index,line in enumerate(lines):
         d.text((16,top+height+6+30*index),line,font=_REPLY_TEXT_F,fill=TEXT_C)
     mask = Image.new("L",card.size)
     ImageDraw.Draw(mask).rounded_rectangle((0,0,width-1,h-1),radius=26,fill=255)
-    canvas = Image.new("RGBA",(W,h))
+    canvas = Image.new("RGBA",(width+68,h))
     canvas.paste(card,(left,0),mask)
     av = _circle_avatar(avatar, size=60) if avatar else None
     av = av or _fallback_avatar(name, size=60)
-    canvas.paste(av,(0,h-60),av)
+    canvas.paste(av,(width+8 if multi else 0,h-60),av)
+    return canvas
+
+
+def _photo_card(name, data, avatar, caption, parent=None):
+    canvas = _media_card(name,data,avatar,caption,parent)
+    if max(canvas.size)<W:
+        canvas = ImageOps.contain(canvas,(W,W),Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     canvas.save(buf,format="WEBP",quality=90,method=5)
     buf.seek(0)
@@ -539,28 +544,22 @@ def _conversation(rows):
     limit = (HMAX - gap*(len(rows)-1)) // len(rows)
     cards = []
     for name, text, avatar, data, caption, parent in rows:
-        picture = None
         if data:
             try:
-                picture = _picture(data)
-                text = caption or ""
+                cards.append(_media_card(name,data,avatar,caption,parent,multi=True))
+                continue
             except (OSError, ValueError, Image.DecompressionBombError):
                 pass
-        media = picture is not None
-        # Grow the working canvas for dense conversations, then fit all rows together.
-        parent_h = (56 if len(rows) <= 3 and not media else 32) if parent else 0
+        parent_h = (56 if len(rows) <= 3 else 32) if parent else 0
         top = 39 + parent_h
-        line_limit = 1 if media else max(1, (limit-top-12)//29)
-        lines = _lines(text, _REPLY_TEXT_F, 378, line_limit) if text else []
-        text_h = len(lines)*29
-        image_h = max(82,limit-top-text_h-8) if media else 0
-        height = top + image_h + text_h + 10
+        lines = _lines(text, _REPLY_TEXT_F, 378, max(1,(limit-top-12)//29))
+        height = top + len(lines)*29 + 10
         card = Image.new("RGBA",(W,height))
-        _bubble(card,0,height,78,name,avatar,True,right_side=media)
+        _bubble(card,0,height,78,name,avatar,True)
         d = ImageDraw.Draw(card)
-        x = 14 if media else 92
+        x = 92
         right = x+406
-        if not parent and not media:
+        if not parent:
             _strip(card,x,top,right,lines,True)
             cards.append(card)
             continue
@@ -573,22 +572,15 @@ def _conversation(rows):
             d.text((x+12,50),title,font=_REPLY_NAME_F,fill="#72e2ef",anchor="lm")
             tx,ty = (x+12,75) if parent_h==56 else (x+24+int(_REPLY_NAME_F.getlength(title)),50)
             d.text((tx,ty),_truncate_px(preview,_REPLY_TEXT_F,right-tx-8),font=_REPLY_TEXT_F,fill=WHITE,anchor="lm")
-        if media:
-            frame = ImageOps.fit(picture,(406,image_h)).filter(ImageFilter.GaussianBlur(12))
-            thumb = ImageOps.contain(picture,frame.size,Image.Resampling.LANCZOS)
-            frame.paste(thumb,((406-thumb.width)//2,(image_h-thumb.height)//2))
-            mask = Image.new("L",frame.size)
-            ImageDraw.Draw(mask).rounded_rectangle((0,0,405,image_h-1),radius=10,fill=255)
-            card.paste(frame,(x,top),mask)
         for index,line in enumerate(lines):
-            d.text((x+2,top+image_h+16+29*index),line,font=_REPLY_TEXT_F,fill=WHITE,anchor="lm")
+            d.text((x+2,top+16+29*index),line,font=_REPLY_TEXT_F,fill=WHITE,anchor="lm")
         cards.append(card)
-    canvas = Image.new("RGBA",(W,sum(c.height for c in cards)+gap*(len(cards)-1)))
+    canvas = Image.new("RGBA",(max(c.width for c in cards),sum(c.height for c in cards)+gap*(len(cards)-1)))
     y = 0
     for card in cards:
-        canvas.paste(card,(0,y))
+        canvas.paste(card,((canvas.width-card.width)//2,y))
         y += card.height+gap
-    canvas.thumbnail((W,HMAX), Image.Resampling.LANCZOS)
+    canvas = ImageOps.contain(canvas,(W,HMAX),Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     canvas.save(buf,format="WEBP",quality=94)
     buf.seek(0)
