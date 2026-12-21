@@ -219,18 +219,35 @@ def _selected_text(command):
 
 
 async def _photo_bytes(client, source):
-    photo = source.photo
+    photo = source.photo or source.sticker
+    target = source
+    if source.sticker and (source.sticker.is_animated or source.sticker.is_video):
+        thumbs = source.sticker.thumbs or []
+        if not thumbs:
+            return None
+        photo = max(thumbs, key=lambda t: t.width*t.height)
+        target = photo.file_id
     if not photo or getattr(source, "has_protected_content", False) or getattr(source, "has_media_spoiler", False):
         return None
-    if (photo.file_size or 0) > 12 * 1024**2:
+    if (getattr(photo, "file_size", 0) or 0) > 12 * 1024**2:
         return None
     try:
-        stream = await asyncio.wait_for(client.download_media(source, in_memory=True), 20)
+        stream = await asyncio.wait_for(client.download_media(target, in_memory=True), 20)
         if stream:
             with stream:
                 return stream.getvalue()
     except (OSError, asyncio.TimeoutError, ValueError, RPCError):
         return None
+
+
+def _picture(data):
+    with Image.open(io.BytesIO(data)) as src:
+        if src.width * src.height > 20000000:
+            raise ValueError("Oversized photo")
+        layer = ImageOps.exif_transpose(src).convert("RGBA")
+        image = Image.new("RGB", layer.size, CARD_BG[:3])
+        image.paste(layer, mask=layer.getchannel("A"))
+        return image
 
 
 def _photo_card(name, data, avatar, caption, parent=None):
@@ -242,10 +259,7 @@ def _photo_card(name, data, avatar, caption, parent=None):
         lines[-1] = _truncate_px(lines[-1] + "...", _REPLY_TEXT_F, width-32)
     footer = 16 + 30*len(lines) if lines else 0
     top = 58 + (64 if parent else 0)
-    with Image.open(io.BytesIO(data)) as src:
-        if src.width * src.height > 20000000:
-            raise ValueError("Oversized photo")
-        photo = ImageOps.exif_transpose(src).convert("RGB")
+    photo = _picture(data)
     height = min(HMAX-top-footer, max(144, round(width*photo.height/photo.width)))
     h = top + height + footer
     card = Image.new("RGBA", (width,h), CARD_BG)
@@ -477,6 +491,72 @@ async def _fetch_avatar(client: Client, src) -> bytes | None:
     return None
 
 
+async def _sequence(client, first, command, count):
+    messages = [first]
+    if first.chat.id != command.chat.id:
+        return messages
+    stop = min(command.id, first.id + 101)
+    for start in range(first.id + 1, stop, 20):
+        ids = list(range(start, min(start + 20, stop)))
+        batch = await client.get_messages(command.chat.id, ids, replies=0)
+        by_id = {m.id: m for m in batch if m and not getattr(m, "empty", False)}
+        for mid in ids:
+            m = by_id.get(mid)
+            if not m or getattr(m, "service", None) or getattr(m, "has_protected_content", False):
+                continue
+            if getattr(m, "message_thread_id", None) != getattr(first, "message_thread_id", None):
+                continue
+            if _extract_msg_preview(m):
+                messages.append(m)
+                if len(messages) == count:
+                    return messages
+    return messages
+
+
+async def _row(client, msg, selected):
+    name, src = _extract_sender_name(msg)
+    data = None
+    if not selected and (msg.photo or msg.sticker):
+        data = await _photo_bytes(client, msg)
+    return name, selected or _extract_msg_preview(msg), await _fetch_avatar(client, src), data, msg.caption
+
+
+def _conversation(rows):
+    gap = 6
+    height = (HMAX - gap*(len(rows)-1)) // len(rows)
+    canvas = Image.new("RGBA", (W, HMAX))
+    draw = ImageDraw.Draw(canvas)
+    for index, (name, text, avatar, data, caption) in enumerate(rows):
+        y = index * (height + gap)
+        draw.rounded_rectangle((62,y,W-1,y+height-1), radius=20, fill=CARD_BG)
+        av = _circle_avatar(avatar, size=54) if avatar else None
+        av = av or _fallback_avatar(name, size=54)
+        canvas.paste(av,(0,y+height-54),av)
+        width = 414
+        if data:
+            try:
+                thumb = ImageOps.contain(_picture(data), (180,height-16), Image.Resampling.LANCZOS)
+                canvas.paste(thumb,(W-thumb.width-8,y+(height-thumb.height)//2))
+                width -= thumb.width + 8
+                text = caption or ""
+            except (OSError, ValueError, Image.DecompressionBombError):
+                pass
+        lines = _wrap(_renderable(text, _REPLY_TEXT_F), _REPLY_TEXT_F, width)
+        limit = (height-38)//29
+        if len(lines)>limit:
+            lines = lines[:limit]
+            lines[-1] = _truncate_px(lines[-1], _REPLY_TEXT_F, width-26) + "..."
+        top = y + (height-30-len(lines)*29)//2
+        draw.text((78,top),_truncate_px(name,_REPLY_NAME_F,width),font=_REPLY_NAME_F,fill=NAME_C)
+        for line_no, line in enumerate(lines):
+            draw.text((78,top+30+29*line_no),line,font=_REPLY_TEXT_F,fill=TEXT_C)
+    buf = io.BytesIO()
+    canvas.save(buf,format="WEBP",quality=92)
+    buf.seek(0)
+    buf.name = "conversation.webp"
+    return buf
+
+
 def register(app, fsub):
     from stick import (
         small_caps,
@@ -493,11 +573,14 @@ def register(app, fsub):
         cmd_arg = parts[1].strip() if len(parts) > 1 else ""
 
         include_reply = (cmd_name == "r")
-        if cmd_arg:
+        count = 1
+        if cmd_arg in ("1", "2", "3", "4", "5") and not include_reply:
+            count = int(cmd_arg)
+        elif cmd_arg:
             if cmd_arg.lower() == "r" and cmd_name in ("q", "quote"):
                 include_reply = True
             else:
-                # Ignore any extra text after /q or /r silently
+                await reply_or_dm(client, message, "Use /q, /q 2 to /q 5, or /q r.")
                 return
 
         if not r:
@@ -512,8 +595,21 @@ def register(app, fsub):
             )
             return
 
-        name, src = _extract_sender_name(r)
         selected = _selected_text(message)
+        if count > 1:
+            try:
+                messages = await _sequence(client, r, message, count)
+            except RPCError:
+                await reply_or_dm(client, message, "I couldn't read the following messages in this chat.")
+                return
+            if len(messages) < count:
+                await reply_or_dm(client, message, f"Only {len(messages)} messages available. Try /q {len(messages)}.")
+                return
+            rows = await asyncio.gather(*(_row(client, m, selected if i == 0 else "")
+                                          for i, m in enumerate(messages)))
+            await r.reply_sticker(sticker=await asyncio.to_thread(_conversation, rows))
+            return
+        name, src = _extract_sender_name(r)
         text = selected or _extract_msg_preview(r)
 
         if not text:
@@ -531,7 +627,7 @@ def register(app, fsub):
         avatar = await _fetch_avatar(client, src)
 
         sticker_buf = None
-        if r.photo and not selected:
+        if (r.photo or r.sticker) and not selected:
             data = await _photo_bytes(client, r)
             if data:
                 try:
@@ -546,5 +642,5 @@ def register(app, fsub):
         reply_target = r if r else message
         await reply_target.reply_sticker(sticker=sticker_buf)
 
-    register_user_command("q", "Turn a replied message into a quote-card sticker (use /q r to include reply).", category=CATEGORY_STICKER)
+    register_user_command("q", "Quote a message or sticker. Use /q 2 to /q 5 for consecutive messages, /q r for replies.", category=CATEGORY_STICKER)
     register_user_command("r", "Turn a replied message (with its parent reply) into a quote sticker.", category=CATEGORY_STICKER)
