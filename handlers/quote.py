@@ -7,11 +7,13 @@ Supports:
 - Forwarded messages (uses original sender's name & avatar)
 - `/q r` and `/r` to include the replied-to parent message box inside the sticker
 """
+import asyncio
 import io
 import unicodedata
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageFilter
 from pyrogram import Client, filters
+from pyrogram.errors import RPCError
 from pyrogram.types import Message
 
 W = 512  # sticker side that must stay exactly 512
@@ -210,6 +212,69 @@ def _fallback_avatar(name: str, size=72):
     return av
 
 
+def _selected_text(command):
+    quote = getattr(command, "quote", None)
+    text = getattr(quote, "text", quote) or getattr(command, "quote_text", None)
+    return text.strip() if isinstance(text, str) else ""
+
+
+async def _photo_bytes(client, source):
+    photo = source.photo
+    if not photo or getattr(source, "has_protected_content", False) or getattr(source, "has_media_spoiler", False):
+        return None
+    if (photo.file_size or 0) > 12 * 1024**2:
+        return None
+    try:
+        stream = await asyncio.wait_for(client.download_media(source, in_memory=True), 20)
+        if stream:
+            with stream:
+                return stream.getvalue()
+    except (OSError, asyncio.TimeoutError, ValueError, RPCError):
+        return None
+
+
+def _photo_card(name, data, avatar, caption, parent=None):
+    # Keep the whole picture visible, even on portrait screenshots.
+    left, width = 68, W - 68
+    lines = _wrap(_renderable(caption, _REPLY_TEXT_F), _REPLY_TEXT_F, width-32) if caption else []
+    if len(lines) > 3:
+        lines = lines[:3]
+        lines[-1] = _truncate_px(lines[-1] + "...", _REPLY_TEXT_F, width-32)
+    footer = 16 + 30*len(lines) if lines else 0
+    top = 58 + (64 if parent else 0)
+    with Image.open(io.BytesIO(data)) as src:
+        if src.width * src.height > 20000000:
+            raise ValueError("Oversized photo")
+        photo = ImageOps.exif_transpose(src).convert("RGB")
+    height = min(HMAX-top-footer, max(144, round(width*photo.height/photo.width)))
+    h = top + height + footer
+    card = Image.new("RGBA", (width,h), CARD_BG)
+    d = ImageDraw.Draw(card)
+    d.text((16,29), _truncate_px(name, _NAME_F, width-32), fill=NAME_C, font=_NAME_F, anchor="lm")
+    if parent:
+        d.rounded_rectangle((12,54,width-12,112), radius=10, fill=REPLY_BG)
+        for y, label, font, color in ((57,parent[0],_REPLY_NAME_F,NAME_C),(82,parent[1],_REPLY_TEXT_F,TEXT_C)):
+            d.text((20,y), _truncate_px(" ".join(label.split()),font,width-40),font=font,fill=color)
+    frame = ImageOps.fit(photo,(width,height)).filter(ImageFilter.GaussianBlur(14))
+    thumb = ImageOps.contain(photo,(width,height),Image.Resampling.LANCZOS)
+    frame.paste(thumb, ((width-thumb.width)//2,(height-thumb.height)//2))
+    card.paste(frame,(0,top))
+    for index,line in enumerate(lines):
+        d.text((16,top+height+6+30*index),line,font=_REPLY_TEXT_F,fill=TEXT_C)
+    mask = Image.new("L",card.size)
+    ImageDraw.Draw(mask).rounded_rectangle((0,0,width-1,h-1),radius=26,fill=255)
+    canvas = Image.new("RGBA",(W,h))
+    canvas.paste(card,(left,0),mask)
+    av = _circle_avatar(avatar, size=60) if avatar else None
+    av = av or _fallback_avatar(name, size=60)
+    canvas.paste(av,(0,h-60),av)
+    buf = io.BytesIO()
+    canvas.save(buf,format="WEBP",quality=90,method=5)
+    buf.seek(0)
+    buf.name = "quote.webp"
+    return buf
+
+
 def _quote_sticker(
     name: str,
     text: str,
@@ -289,19 +354,23 @@ def _quote_sticker(
 
 
 def _is_forwarded(msg: Message) -> bool:
+    if hasattr(msg, 'forward_origin'):
+        return bool(msg.forward_origin)
     return bool(msg.forward_from or msg.forward_from_chat or msg.forward_sender_name)
 
 
 def _extract_sender_name(msg: Message):
     """Prefer original forwarded author when the message is forwarded."""
-    if msg.forward_from:
-        src = msg.forward_from
-    elif msg.forward_from_chat:
-        src = msg.forward_from_chat
-    elif msg.forward_sender_name:
-        return msg.forward_sender_name, None
-    else:
-        src = msg.from_user or getattr(msg, "sender_chat", None)
+    origin = getattr(msg, "forward_origin", None)
+    legacy_sender = None
+    if not hasattr(msg, "forward_origin"):
+        if msg.forward_sender_name:
+            return msg.forward_sender_name, None
+        legacy_sender = msg.forward_from or msg.forward_from_chat
+    if getattr(origin, "sender_user_name", None):
+        return origin.sender_user_name, None
+    src = (legacy_sender or getattr(origin, "sender_user", None) or getattr(origin, "chat", None)
+           or getattr(origin, "sender_chat", None) or msg.from_user or msg.sender_chat)
 
     first = getattr(src, "first_name", "") or ""
     last = getattr(src, "last_name", "") or ""
@@ -437,14 +506,15 @@ def register(app, fsub):
                 message,
                 small_caps(
                     "💬 Usage:\n"
-                    "• Reply to any message with /q to make a quote sticker.\n"
+                    "• Reply to text or a photo with /q. Select words using Telegram Quote to include only those words.\n"
                     "• Reply with /q r or /r to also include the replied-to message!"
                 ),
             )
             return
 
         name, src = _extract_sender_name(r)
-        text = _extract_msg_preview(r)
+        selected = _selected_text(message)
+        text = selected or _extract_msg_preview(r)
 
         if not text:
             await reply_or_dm(client, message, small_caps("❌ Only text or captioned messages can be quoted."))
@@ -456,17 +526,23 @@ def register(app, fsub):
             parent = await _resolve_parent_reply(client, r)
             if parent:
                 reply_name, _ = _extract_sender_name(parent)
-                reply_text = _extract_msg_preview(parent) or "Message"
+                reply_text = _selected_text(r) or _extract_msg_preview(parent) or "Message"
 
         avatar = await _fetch_avatar(client, src)
 
-        sticker_buf = _quote_sticker(
-            name,
-            text,
-            avatar=avatar,
-            reply_name=reply_name,
-            reply_text=reply_text,
-        )
+        sticker_buf = None
+        if r.photo and not selected:
+            data = await _photo_bytes(client, r)
+            if data:
+                try:
+                    sticker_buf = await asyncio.to_thread(
+                        _photo_card, name, data, avatar, r.caption or "",
+                        (reply_name, reply_text) if reply_name else None,
+                    )
+                except (ValueError, OSError, Image.DecompressionBombError):
+                    pass
+        if sticker_buf is None:
+            sticker_buf = _quote_sticker(name, text, avatar, reply_name, reply_text)
         reply_target = r if r else message
         await reply_target.reply_sticker(sticker=sticker_buf)
 
