@@ -91,3 +91,34 @@ class QuoteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(card.height,512)
             self.client.get_messages.assert_awaited_with(-42,[11,12,13,14],replies=0)
         self.assertEqual(self.source.reply_sticker.await_count,2)
+
+    async def test_exact_parent_and_selected_fragment(self):
+        parent = Message(id=8, text="first second", from_user=NS(first_name="Cherry"))
+        msg = Message(id=12, text="reply", reply_to_message_id=8)
+        known = {8: parent, 11: Message(id=11,text="unrelated")}
+        self.assertEqual(await quote._reply_info(self.client,msg,known),("Cherry","first second"))
+        msg.quote = TextQuote(text="second",position=6)
+        self.assertEqual(await quote._reply_info(self.client,msg,known),("Cherry","second"))
+        self.client.get_messages.assert_not_awaited()
+        self.assertIsNone(await quote._reply_info(self.client,parent,known))
+
+    async def test_missing_parent(self):
+        msg = Message(id=15,chat=NS(id=-42),text="reply",reply_to_message_id=6)
+        self.client.get_messages.return_value = Message(id=6,empty=True)
+        self.assertEqual(await quote._reply_info(self.client,msg,{}),("Reply","Message unavailable"))
+        self.client.get_messages.assert_awaited_once_with(-42,6,replies=0)
+
+    async def test_multi_photo_position(self):
+        def png(color):
+            stream = io.BytesIO()
+            Image.new("RGB",(160,120),color).save(stream,"PNG")
+            return stream.getvalue()
+        row = ("Cherry","Photo",png("blue"),png("red"),None,None)
+        with Image.open(quote._conversation([row]*3)) as card:
+            self.assertEqual(max(card.size),512)
+            self.assertGreater(card.getpixel((480,132))[2],200)
+            self.assertGreater(card.getpixel((200,80))[0],200)
+            self.assertLess(card.getpixel((200,20))[0],150)
+        row = (*row[:-1],("Kaizen","Hi"))
+        with Image.open(quote._conversation([row]*5)) as card:
+            self.assertEqual(max(card.size),512)

@@ -287,7 +287,7 @@ def _photo_card(name, data, avatar, caption, parent=None):
 LAVENDER = "#c1a2ff"
 
 
-def _bubble(canvas, y, height, left, name, avatar, compact=False):
+def _bubble(canvas, y, height, left, name, avatar, compact=False, right_side=False):
     width = W-left
     radius = min(36, height//4)
     mask = Image.new("L",(width,height))
@@ -300,10 +300,13 @@ def _bubble(canvas, y, height, left, name, avatar, compact=False):
     d.rounded_rectangle((left,y,W-1,y+height-1), radius, outline="#62576e",width=1)
     d.polygon([(left,y+height-radius),(left-2,y+height-10),
                (left-13,y+height-1),(left+radius,y+height-1)],fill=bg.getpixel((0,height-1)))
-    size = left-16
+    if right_side:
+        canvas.paste(ImageOps.mirror(canvas))
+        left = 0
+    size = W-width-16
     av = _circle_avatar(avatar, size=size) if avatar else None
     av = av or _fallback_avatar(name, size=size)
-    canvas.paste(av,(0,y+height-size),av)
+    canvas.paste(av,(W-size if right_side else 0,y+height-size),av)
     font = _REPLY_NAME_F if compact else _NAME_F
     inset = 16 if compact else 23
     name = _truncate_px(name, font, width-2*inset) or "Anonymous"
@@ -502,41 +505,92 @@ async def _sequence(client, first, command, count):
     return messages
 
 
-async def _row(client, msg, selected):
+async def _reply_info(client, msg, known):
+    parent = getattr(msg, "reply_to_message", None)
+    mid = getattr(msg, "reply_to_message_id", None)
+    if not parent and not mid:
+        return None
+    if not parent:
+        parent = known.get(mid)
+    if not parent:
+        try:
+            parent = await client.get_messages(msg.chat.id, mid, replies=0)
+        except (RPCError, ValueError, asyncio.TimeoutError):
+            parent = None
+    if not parent or getattr(parent, "empty", False):
+        return ("Reply", "Message unavailable")
+    name, _ = _extract_sender_name(parent)
+    if getattr(parent, "has_protected_content", False):
+        return name, "Protected message"
+    return name, _selected_text(msg) or _extract_msg_preview(parent) or "Message"
+
+
+async def _row(client, msg, selected, known):
     name, src = _extract_sender_name(msg)
     data = None
     if not selected and (msg.photo or msg.sticker):
         data = await _photo_bytes(client, msg)
-    return name, selected or _extract_msg_preview(msg), await _fetch_avatar(client, src), data, msg.caption
+    parent = await _reply_info(client, msg, known)
+    return name, selected or _extract_msg_preview(msg), await _fetch_avatar(client, src), data, msg.caption, parent
 
 
 def _conversation(rows):
     gap = 6
     limit = (HMAX - gap*(len(rows)-1)) // len(rows)
-    prepared = []
-    for name, text, avatar, data, caption in rows:
-        thumb = None
+    cards = []
+    for name, text, avatar, data, caption, parent in rows:
+        picture = None
         if data:
             try:
-                thumb = ImageOps.contain(_picture(data),(160,limit-16),Image.Resampling.LANCZOS)
+                picture = _picture(data)
                 text = caption or ""
             except (OSError, ValueError, Image.DecompressionBombError):
                 pass
-        right = W-16-(thumb.width+10 if thumb else 0)
-        lines = _lines(text,_REPLY_TEXT_F,right-136,(limit-60)//29) if text else []
-        height = limit if thumb else 60+29*len(lines)
-        prepared.append((name,avatar,thumb,right,lines,height))
-    canvas = Image.new("RGBA",(W,sum(row[-1] for row in prepared)+gap*(len(rows)-1)))
+        media = picture is not None
+        # Grow the working canvas for dense conversations, then fit all rows together.
+        parent_h = (56 if len(rows) <= 3 and not media else 32) if parent else 0
+        top = 39 + parent_h
+        line_limit = 1 if media else max(1, (limit-top-12)//29)
+        lines = _lines(text, _REPLY_TEXT_F, 378, line_limit) if text else []
+        text_h = len(lines)*29
+        image_h = max(82,limit-top-text_h-8) if media else 0
+        height = top + image_h + text_h + 10
+        card = Image.new("RGBA",(W,height))
+        _bubble(card,0,height,78,name,avatar,True,right_side=media)
+        d = ImageDraw.Draw(card)
+        x = 14 if media else 92
+        right = x+406
+        if not parent and not media:
+            _strip(card,x,top,right,lines,True)
+            cards.append(card)
+            continue
+        if parent:
+            who, preview = parent
+            preview = " ".join(preview.split())
+            d.rounded_rectangle((x,37,right,top-5),radius=8,fill="#22394b")
+            d.rounded_rectangle((x,37,x+4,top-5),radius=2,fill="#62d8e9")
+            title = _truncate_px(who,_REPLY_NAME_F,180 if parent_h==32 else 370)
+            d.text((x+12,50),title,font=_REPLY_NAME_F,fill="#72e2ef",anchor="lm")
+            tx,ty = (x+12,75) if parent_h==56 else (x+24+int(_REPLY_NAME_F.getlength(title)),50)
+            d.text((tx,ty),_truncate_px(preview,_REPLY_TEXT_F,right-tx-8),font=_REPLY_TEXT_F,fill=WHITE,anchor="lm")
+        if media:
+            frame = ImageOps.fit(picture,(406,image_h)).filter(ImageFilter.GaussianBlur(12))
+            thumb = ImageOps.contain(picture,frame.size,Image.Resampling.LANCZOS)
+            frame.paste(thumb,((406-thumb.width)//2,(image_h-thumb.height)//2))
+            mask = Image.new("L",frame.size)
+            ImageDraw.Draw(mask).rounded_rectangle((0,0,405,image_h-1),radius=10,fill=255)
+            card.paste(frame,(x,top),mask)
+        for index,line in enumerate(lines):
+            d.text((x+2,top+image_h+16+29*index),line,font=_REPLY_TEXT_F,fill=WHITE,anchor="lm")
+        cards.append(card)
+    canvas = Image.new("RGBA",(W,sum(c.height for c in cards)+gap*(len(cards)-1)))
     y = 0
-    for name,avatar,thumb,right,lines,height in prepared:
-        _bubble(canvas,y,height,68,_truncate_px(name,_REPLY_NAME_F,right-86),avatar,True)
-        if thumb:
-            canvas.paste(thumb,(W-thumb.width-8,y+(height-thumb.height)//2))
-        if lines:
-            _strip(canvas,84,y+39,right,lines,True)
-        y += height+gap
+    for card in cards:
+        canvas.paste(card,(0,y))
+        y += card.height+gap
+    canvas.thumbnail((W,HMAX), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    canvas.save(buf,format="WEBP",quality=92)
+    canvas.save(buf,format="WEBP",quality=94)
     buf.seek(0)
     buf.name = "conversation.webp"
     return buf
@@ -590,7 +644,8 @@ def register(app, fsub):
             if len(messages) < count:
                 await reply_or_dm(client, message, f"Only {len(messages)} messages available. Try /q {len(messages)}.")
                 return
-            rows = await asyncio.gather(*(_row(client, m, selected if i == 0 else "")
+            known = {m.id: m for m in messages}
+            rows = await asyncio.gather(*(_row(client, m, selected if i == 0 else "", known)
                                           for i, m in enumerate(messages)))
             await r.reply_sticker(sticker=await asyncio.to_thread(_conversation, rows))
             return
@@ -603,6 +658,8 @@ def register(app, fsub):
 
         reply_name = None
         reply_text = None
+        if not include_reply and not selected:
+            reply_name, reply_text = await _reply_info(client, r, {}) or (None, None)
         if include_reply and r:
             parent = await _resolve_parent_reply(client, r)
             if parent:
