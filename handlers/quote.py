@@ -184,11 +184,6 @@ def _circle_avatar(data: bytes, size=96):
         return None
 
 
-def _dark_bg(w, h):
-    """Solid Telegram dark-mode bubble background."""
-    return Image.new("RGBA", (w, h), CARD_BG)
-
-
 def _fallback_avatar(name: str, size=72):
     av = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(av)
@@ -262,9 +257,9 @@ def _photo_card(name, data, avatar, caption, parent=None):
     photo = _picture(data)
     height = min(HMAX-top-footer, max(144, round(width*photo.height/photo.width)))
     h = top + height + footer
-    card = Image.new("RGBA", (width,h), CARD_BG)
+    card = Image.new("RGBA", (width,h), "#332c40")
     d = ImageDraw.Draw(card)
-    d.text((16,29), _truncate_px(name, _NAME_F, width-32), fill=NAME_C, font=_NAME_F, anchor="lm")
+    d.text((16,29), _truncate_px(name, _NAME_F, width-32), fill=LAVENDER, font=_NAME_F, anchor="lm")
     if parent:
         d.rounded_rectangle((12,54,width-12,112), radius=10, fill=REPLY_BG)
         for y, label, font, color in ((57,parent[0],_REPLY_NAME_F,NAME_C),(82,parent[1],_REPLY_TEXT_F,TEXT_C)):
@@ -289,79 +284,73 @@ def _photo_card(name, data, avatar, caption, parent=None):
     return buf
 
 
-def _quote_sticker(
-    name: str,
-    text: str,
-    avatar: bytes = None,
-    reply_name: str = None,
-    reply_text: str = None,
-) -> io.BytesIO:
-    pad, av_size = 28, 72
+LAVENDER = "#c1a2ff"
 
-    max_name_px = W - pad - av_size - 16 - pad
-    name = _truncate_px(name or "Anonymous", _NAME_F, max_name_px) or "Anonymous"
 
-    has_reply = bool(reply_name and reply_text)
-    max_lines = 5 if has_reply else 7
-
-    body = _renderable(text, _TEXT_F)
-    all_lines = _wrap(body, _TEXT_F, W - 2 * pad)
-    if not all_lines:
-        all_lines = ["..."]
-    lines = all_lines[:max_lines]
-    if len(all_lines) > max_lines:
-        lines[-1] = lines[-1].rstrip("…") + "…"
-
-    top = pad + av_size + 20
-    reply_h = 68
-    reply_gap = 14
-    body_y = top + (reply_h + reply_gap if has_reply else 0)
-
-    h = min(HMAX, max(200, body_y + len(lines) * 40 + 22))
-    canvas = Image.new("RGBA", (W, h), (0, 0, 0, 0))
-    mask = Image.new("L", (W, h), 0)
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, W - 1, h - 1), radius=28, fill=255)
-    canvas.paste(_dark_bg(W, h), (0, 0), mask)
-
-    av = _circle_avatar(avatar, size=av_size) if avatar else None
-    if av is None:
-        av = _fallback_avatar(name or "?", size=av_size)
-    canvas.paste(av, (pad, pad), av)
-
+def _bubble(canvas, y, height, left, name, avatar, compact=False):
+    width = W-left
+    radius = min(36, height//4)
+    mask = Image.new("L",(width,height))
+    ImageDraw.Draw(mask).rounded_rectangle((0,0,width-1,height-1),radius,fill=255)
+    ramp = Image.linear_gradient("L").rotate(45, resample=Image.Resampling.BILINEAR, fillcolor=128)
+    ramp = ramp.crop((40,40,216,216)).resize((width,height))
+    bg = ImageOps.colorize(ramp, "#473d52", "#201c29").convert("RGBA")
+    canvas.paste(bg,(left,y),mask)
     d = ImageDraw.Draw(canvas)
-    try:
-        name_bb = d.textbbox((0, 0), name, font=_NAME_F)
-        name_h = name_bb[3] - name_bb[1]
-        name_y = pad + (av_size - name_h) // 2 - name_bb[1]
-    except Exception:
-        name_y = pad + 14
-    d.text((pad + av_size + 16, name_y), name, font=_NAME_F, fill=NAME_C)
+    d.rounded_rectangle((left,y,W-1,y+height-1), radius, outline="#62576e",width=1)
+    d.polygon([(left,y+height-radius),(left-2,y+height-10),
+               (left-13,y+height-1),(left+radius,y+height-1)],fill=bg.getpixel((0,height-1)))
+    size = left-16
+    av = _circle_avatar(avatar, size=size) if avatar else None
+    av = av or _fallback_avatar(name, size=size)
+    canvas.paste(av,(0,y+height-size),av)
+    font = _REPLY_NAME_F if compact else _NAME_F
+    inset = 16 if compact else 23
+    name = _truncate_px(name, font, width-2*inset) or "Anonymous"
+    d.text((left+inset,y+(20 if compact else 36)),name,font=font,fill=LAVENDER,anchor="lm")
 
-    if has_reply:
-        overlay = Image.new("RGBA", (W, h), (0, 0, 0, 0))
-        od = ImageDraw.Draw(overlay)
-        rx1, ry1 = pad, top
-        rx2, ry2 = W - pad, top + reply_h
-        od.rounded_rectangle((rx1, ry1, rx2, ry2), radius=12, fill=REPLY_BG)
-        od.rounded_rectangle((rx1, ry1, rx1 + 6, ry2), radius=3, fill=NAME_C)
-        canvas = Image.alpha_composite(canvas, overlay)
+
+def _strip(canvas, x, y, right, lines, compact=False):
+    d = ImageDraw.Draw(canvas)
+    font = _REPLY_TEXT_F if compact else _TEXT_F
+    step = 29 if compact else 40
+    end = y + len(lines)*step + (8 if compact else 12)
+    d.rounded_rectangle((x,y,right,end),radius=10,fill="#40374f")
+    d.rounded_rectangle((x,y,x+5,end),radius=3,fill=LAVENDER)
+    for dx in (0,9):
+        a = right-25+dx
+        d.ellipse((a,y+8,a+5,y+13),fill=LAVENDER)
+        d.line((a+4,y+12,a+1,y+18),fill=LAVENDER,width=2)
+    for n,line in enumerate(lines):
+        d.text((x+17,y+(4 if compact else 6)+step//2+n*step),line,
+               font=font,fill=TEXT_C,anchor="lm")
+
+
+def _lines(text,font,width,limit):
+    lines = []
+    for part in text.splitlines():
+        lines.extend(_wrap(_renderable(part,font),font,width))
+    if len(lines)>limit:
+        lines = lines[:limit]
+        lines[-1] = _truncate_px(lines[-1],font,width-32) + "..."
+    return lines or ["..."]
+
+
+def _quote_sticker(name, text, avatar=None, reply_name=None, reply_text=None):
+    parent = bool(reply_name and reply_text)
+    y = 68 + (76 if parent else 0)
+    lines = _lines(text,_TEXT_F,318,(HMAX-y-34)//40)
+    h = y + len(lines)*40 + 34
+    canvas = Image.new("RGBA",(W,h))
+    _bubble(canvas,0,h,88,name,avatar)
+    if parent:
         d = ImageDraw.Draw(canvas)
-
-        reply_inner_max = (rx2 - rx1) - 24
-        r_name = _truncate_px(reply_name, _REPLY_NAME_F, reply_inner_max) or "User"
-        r_text = _truncate_px(" ".join(reply_text.split()), _REPLY_TEXT_F, reply_inner_max) or "..."
-        d.text((rx1 + 16, ry1 + 8), r_name, font=_REPLY_NAME_F, fill=NAME_C)
-        d.text((rx1 + 16, ry1 + 36), r_text, font=_REPLY_TEXT_F, fill=TEXT_C)
-
-    y = body_y
-    for ln in lines:
-        if y + 36 > h - 10:
-            break
-        d.text((pad, y), ln, font=_TEXT_F, fill=TEXT_C)
-        y += 40
-
+        d.rounded_rectangle((111,64,489,130),radius=10,fill="#292334")
+        d.text((125,68),_truncate_px(reply_name,_REPLY_NAME_F,345),font=_REPLY_NAME_F,fill=LAVENDER)
+        d.text((125,96),_truncate_px(" ".join(reply_text.split()),_REPLY_TEXT_F,345),font=_REPLY_TEXT_F,fill=WHITE)
+    _strip(canvas,111,y,489,lines)
     buf = io.BytesIO()
-    canvas.save(buf, format="WEBP", lossless=True)
+    canvas.save(buf,format="WEBP",lossless=True)
     buf.seek(0)
     buf.name = "quote.webp"
     return buf
@@ -523,33 +512,29 @@ async def _row(client, msg, selected):
 
 def _conversation(rows):
     gap = 6
-    height = (HMAX - gap*(len(rows)-1)) // len(rows)
-    canvas = Image.new("RGBA", (W, HMAX))
-    draw = ImageDraw.Draw(canvas)
-    for index, (name, text, avatar, data, caption) in enumerate(rows):
-        y = index * (height + gap)
-        draw.rounded_rectangle((62,y,W-1,y+height-1), radius=20, fill=CARD_BG)
-        av = _circle_avatar(avatar, size=54) if avatar else None
-        av = av or _fallback_avatar(name, size=54)
-        canvas.paste(av,(0,y+height-54),av)
-        width = 414
+    limit = (HMAX - gap*(len(rows)-1)) // len(rows)
+    prepared = []
+    for name, text, avatar, data, caption in rows:
+        thumb = None
         if data:
             try:
-                thumb = ImageOps.contain(_picture(data), (180,height-16), Image.Resampling.LANCZOS)
-                canvas.paste(thumb,(W-thumb.width-8,y+(height-thumb.height)//2))
-                width -= thumb.width + 8
+                thumb = ImageOps.contain(_picture(data),(160,limit-16),Image.Resampling.LANCZOS)
                 text = caption or ""
             except (OSError, ValueError, Image.DecompressionBombError):
                 pass
-        lines = _wrap(_renderable(text, _REPLY_TEXT_F), _REPLY_TEXT_F, width)
-        limit = (height-38)//29
-        if len(lines)>limit:
-            lines = lines[:limit]
-            lines[-1] = _truncate_px(lines[-1], _REPLY_TEXT_F, width-26) + "..."
-        top = y + (height-30-len(lines)*29)//2
-        draw.text((78,top),_truncate_px(name,_REPLY_NAME_F,width),font=_REPLY_NAME_F,fill=NAME_C)
-        for line_no, line in enumerate(lines):
-            draw.text((78,top+30+29*line_no),line,font=_REPLY_TEXT_F,fill=TEXT_C)
+        right = W-16-(thumb.width+10 if thumb else 0)
+        lines = _lines(text,_REPLY_TEXT_F,right-136,(limit-60)//29) if text else []
+        height = limit if thumb else 60+29*len(lines)
+        prepared.append((name,avatar,thumb,right,lines,height))
+    canvas = Image.new("RGBA",(W,sum(row[-1] for row in prepared)+gap*(len(rows)-1)))
+    y = 0
+    for name,avatar,thumb,right,lines,height in prepared:
+        _bubble(canvas,y,height,68,_truncate_px(name,_REPLY_NAME_F,right-86),avatar,True)
+        if thumb:
+            canvas.paste(thumb,(W-thumb.width-8,y+(height-thumb.height)//2))
+        if lines:
+            _strip(canvas,84,y+39,right,lines,True)
+        y += height+gap
     buf = io.BytesIO()
     canvas.save(buf,format="WEBP",quality=92)
     buf.seek(0)

@@ -86,6 +86,8 @@ class QuoteTests(unittest.IsolatedAsyncioTestCase):
                 rows = render.call_args.args[0]
                 self.assertEqual([r[1] for r in rows],["hello","hi","etc"][:n])
             sent = self.source.reply_sticker.await_args.kwargs["sticker"]
-            self.assertEqual(Image.open(sent).size,(512,512))
+            with Image.open(sent) as card:
+                self.assertEqual(card.width,512)
+                self.assertLessEqual(card.height,512)
             self.client.get_messages.assert_awaited_with(-42,[11,12,13,14],replies=0)
         self.assertEqual(self.source.reply_sticker.await_count,2)
